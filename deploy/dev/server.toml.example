@@ -1,0 +1,18 @@
+# Local development only. Remote company connections require the production
+# TLS and recovery controls described in the PRD.
+listen = "127.0.0.1:18080"
+
+[database]
+host = "127.0.0.1"
+port = 5432
+name = "agent_cospace_dev"
+user = "agent_cospace"
+password_file = "/absolute/private/path/db-password"
+
+[storage]
+objects = "/absolute/private/path/objects"
+safety = "/another/private/path/safety"
+# Defaults: keep 1 GiB free and accept objects up to 32 MiB.
+# min_free_bytes = 1073741824
+# max_object_bytes = 33554432
+# max_attachment_bytes = 20971520

@@ -3,11 +3,133 @@ use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE as BASE64_URL
 use base64::Engine as _;
 use serde_json::Value;
 use std::cell::Cell;
+use std::io::Read;
 
 const MAX_TRANSCRIPT_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 thread_local! {
     static IMAGE_DECODE_REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
+    static ATTACHMENT_DIAGNOSTICS: Cell<Option<AttachmentDiagnostics>> = const { Cell::new(None) };
+}
+
+/// Counts only image parts that the detail parser recognized but could not archive.
+/// No native path, URL, or attachment bytes are stored in these diagnostics.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AttachmentDiagnostics {
+    pub unavailable: u32,
+    pub oversized: u32,
+    pub invalid: u32,
+    #[serde(default)]
+    pub policy_excluded: u32,
+}
+
+impl AttachmentDiagnostics {
+    pub fn add(&mut self, other: Self) {
+        self.unavailable = self.unavailable.saturating_add(other.unavailable);
+        self.oversized = self.oversized.saturating_add(other.oversized);
+        self.invalid = self.invalid.saturating_add(other.invalid);
+        self.policy_excluded = self.policy_excluded.saturating_add(other.policy_excluded);
+    }
+}
+
+struct AttachmentDiagnosticScope(Option<AttachmentDiagnostics>);
+
+impl Drop for AttachmentDiagnosticScope {
+    fn drop(&mut self) {
+        ATTACHMENT_DIAGNOSTICS.with(|slot| slot.set(self.0));
+    }
+}
+
+pub fn capture_attachment_diagnostics<T>(f: impl FnOnce() -> T) -> (T, AttachmentDiagnostics) {
+    let previous =
+        ATTACHMENT_DIAGNOSTICS.with(|slot| slot.replace(Some(AttachmentDiagnostics::default())));
+    let _scope = AttachmentDiagnosticScope(previous);
+    let result = f();
+    let diagnostics = ATTACHMENT_DIAGNOSTICS.with(|slot| slot.get().unwrap_or_default());
+    (result, diagnostics)
+}
+
+fn note_attachment_failure(part: &Value) {
+    note_attachment_failure_kind(image_failure_kind(part, 0));
+}
+
+fn note_attachment_failure_kind(kind: ImageFailure) {
+    ATTACHMENT_DIAGNOSTICS.with(|slot| {
+        if let Some(mut diagnostics) = slot.get() {
+            match kind {
+                ImageFailure::Unavailable => {
+                    diagnostics.unavailable = diagnostics.unavailable.saturating_add(1)
+                }
+                ImageFailure::Oversized => {
+                    diagnostics.oversized = diagnostics.oversized.saturating_add(1)
+                }
+                ImageFailure::Invalid => {
+                    diagnostics.invalid = diagnostics.invalid.saturating_add(1)
+                }
+            }
+            slot.set(Some(diagnostics));
+        }
+    });
+}
+
+enum ImageFailure {
+    Unavailable,
+    Oversized,
+    Invalid,
+}
+
+fn image_failure_kind(part: &Value, depth: usize) -> ImageFailure {
+    if depth > 5 {
+        return ImageFailure::Invalid;
+    }
+    for key in ["source", "inlineData", "inline_data"] {
+        if let Some(inner) = part.get(key) {
+            return image_failure_kind(inner, depth + 1);
+        }
+    }
+    for key in [
+        "image_url",
+        "imageUrl",
+        "url",
+        "uri",
+        "fileUri",
+        "file_uri",
+        "path",
+    ] {
+        if let Some(source) = part.get(key) {
+            if let Some(value) = source.as_str() {
+                if !value.starts_with("data:") {
+                    return ImageFailure::Unavailable;
+                }
+                let encoded_len = value.split_once(',').map_or(0, |(_, data)| data.len());
+                return if encoded_len > MAX_IMAGE_B64 {
+                    ImageFailure::Oversized
+                } else {
+                    ImageFailure::Invalid
+                };
+            }
+            return image_failure_kind(source, depth + 1);
+        }
+    }
+    if let Some(data) = part.get("data") {
+        match data {
+            Value::String(value)
+                if value
+                    .strip_prefix("data:")
+                    .and_then(|uri| uri.split_once(',').map(|(_, data)| data.len()))
+                    .unwrap_or(value.len())
+                    > MAX_IMAGE_B64 =>
+            {
+                return ImageFailure::Oversized
+            }
+            Value::Array(values) if values.len() > MAX_IMAGE_BYTES as usize => {
+                return ImageFailure::Oversized
+            }
+            Value::Object(_) => return image_failure_kind(data, depth + 1),
+            _ => {}
+        }
+    }
+    ImageFailure::Invalid
 }
 
 /// 一次会话解析的图片压缩字节总预算。嵌套调用复用外层预算，离开解析作用域后恢复。
@@ -874,6 +996,7 @@ fn collect_content(v: &Value, decode_images: bool, depth: usize, parsed: &mut Pa
                         parsed.push_image(image);
                         return;
                     }
+                    note_attachment_failure(v);
                 }
                 parsed.push_text(IMAGE_PLACEHOLDER);
                 return;
@@ -1098,15 +1221,126 @@ pub fn image_from_session_file(
     session: &std::path::Path,
     path: &std::path::Path,
 ) -> Option<ImageAttachment> {
-    let real = std::fs::canonicalize(path).ok()?;
-    if !real.starts_with(std::fs::canonicalize(session).ok()?) {
+    let session_root = std::fs::canonicalize(session).ok()?;
+    let real = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(_) => {
+            note_attachment_failure_kind(ImageFailure::Unavailable);
+            return None;
+        }
+    };
+    if !real.starts_with(session_root) {
+        note_attachment_failure_kind(ImageFailure::Invalid);
         return None;
     }
-    let len = std::fs::metadata(&real).ok()?.len();
-    if len == 0 || len > MAX_IMAGE_BYTES || !image_decode_budget_allows(len as usize) {
+    // Resolve the approved path once, then walk every component through
+    // directory descriptors. A symlink swapped in after canonicalize cannot
+    // redirect the subsequent open outside the approved session directory.
+    let file = match open_approved_image_file(&real) {
+        Ok(file) => file,
+        Err(_) => {
+            note_attachment_failure_kind(ImageFailure::Unavailable);
+            return None;
+        }
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => {
+            note_attachment_failure_kind(ImageFailure::Invalid);
+            return None;
+        }
+    };
+    let len = metadata.len();
+    if len > MAX_IMAGE_BYTES || !image_decode_budget_allows(len as usize) {
+        note_attachment_failure_kind(ImageFailure::Oversized);
         return None;
     }
-    attachment_from_bytes(std::fs::read(&real).ok()?, None)
+    if len == 0 {
+        note_attachment_failure_kind(ImageFailure::Invalid);
+        return None;
+    }
+    // The file can grow after metadata(): cap the read itself as well.
+    let mut bytes = Vec::with_capacity(len as usize);
+    if file
+        .take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        note_attachment_failure_kind(ImageFailure::Unavailable);
+        return None;
+    }
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        note_attachment_failure_kind(ImageFailure::Oversized);
+        return None;
+    }
+    let image = attachment_from_bytes(bytes, None);
+    if image.is_none() {
+        note_attachment_failure_kind(ImageFailure::Invalid);
+    }
+    image
+}
+
+#[cfg(unix)]
+fn open_approved_image_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    let root = CString::new("/").unwrap();
+    // SAFETY: root is a valid NUL-terminated path and the returned descriptor
+    // is immediately owned by OwnedFd.
+    let root_fd = unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: open returned a new descriptor that is not owned elsewhere.
+    let mut current = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    let mut components = path.components().peekable();
+    if components.next() != Some(Component::RootDir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "image path must be absolute",
+        ));
+    }
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "image path contains an unsafe component",
+            ));
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid image path")
+        })?;
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | if components.peek().is_some() {
+                libc::O_DIRECTORY
+            } else {
+                0
+            };
+        // SAFETY: current is a live directory descriptor, name is NUL-terminated,
+        // and each newly opened descriptor is immediately assigned one owner.
+        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new descriptor that is not owned elsewhere.
+        current = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    Ok(std::fs::File::from(current))
+}
+
+#[cfg(not(unix))]
+fn open_approved_image_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 /// URI / 目录名里的 percent-encoding(`%2F` → `/`)。逐字节解,不成对的 `%` 原样留着,
@@ -2192,6 +2426,95 @@ mod tests {
         let parsed = content_parts(&content, true);
         assert_eq!(parsed.text, IMAGE_PLACEHOLDER);
         assert!(parsed.images.is_empty());
+    }
+
+    #[test]
+    fn rejected_image_sources_are_counted_without_reading_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("private.png");
+        std::fs::write(&secret, b"private bytes").unwrap();
+        let remote = serde_json::json!({"type": "image", "image_url": "https://example.invalid/private.png"});
+        let local = serde_json::json!({"type": "image", "path": secret});
+        let escaped = serde_json::json!({"type": "image", "path": "../../private.png"});
+        let oversized = serde_json::json!({
+            "type": "image",
+            "image_url": format!("data:image/png;base64,{}", "A".repeat(MAX_IMAGE_B64 + 1))
+        });
+        let broken = serde_json::json!({"type": "image", "data": "not-base64"});
+        let ((remote, local, escaped, oversized, broken), issues) =
+            capture_attachment_diagnostics(|| {
+                (
+                    content_parts(&remote, true),
+                    content_parts(&local, true),
+                    content_parts(&escaped, true),
+                    content_parts(&oversized, true),
+                    content_parts(&broken, true),
+                )
+            });
+        for content in [&remote, &local, &escaped, &oversized, &broken] {
+            assert!(content.images.is_empty());
+            assert_eq!(content.text, IMAGE_PLACEHOLDER);
+        }
+        assert_eq!(issues.unavailable, 3);
+        assert_eq!(issues.oversized, 1);
+        assert_eq!(issues.invalid, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_session_file_cannot_follow_symlink_outside_root() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session");
+        std::fs::create_dir(&session).unwrap();
+        let outside = dir.path().join("outside.png");
+        std::fs::write(&outside, b"\x89PNG\r\n\x1a\nsecret").unwrap();
+        let link = session.join("image.png");
+        symlink(&outside, &link).unwrap();
+        let (_, issues) = capture_attachment_diagnostics(|| {
+            assert!(image_from_session_file(&session, &link).is_none());
+            assert!(image_from_session_file(&session, &session.join("missing.png")).is_none());
+            let oversized = session.join("large.png");
+            std::fs::File::create(&oversized)
+                .unwrap()
+                .set_len(MAX_IMAGE_BYTES + 1)
+                .unwrap();
+            assert!(image_from_session_file(&session, &oversized).is_none());
+        });
+        assert_eq!(issues.invalid, 1);
+        assert_eq!(issues.unavailable, 1);
+        assert_eq!(issues.oversized, 1);
+        let inside = session.join("inside.png");
+        std::fs::write(&inside, b"\x89PNG\r\n\x1a\ninside").unwrap();
+        assert!(image_from_session_file(&session, &inside).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_image_open_rejects_symlinks_swapped_after_path_validation() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&session).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let inside = session.join("inside.png");
+        let outside_file = outside.join("inside.png");
+        std::fs::write(&inside, b"approved").unwrap();
+        std::fs::write(&outside_file, b"outside").unwrap();
+        let validated = inside.canonicalize().unwrap();
+        std::fs::rename(&inside, session.join("old.png")).unwrap();
+        symlink(&outside_file, &inside).unwrap();
+        assert!(open_approved_image_file(&validated).is_err());
+
+        let assets = session.join("assets");
+        std::fs::create_dir(&assets).unwrap();
+        let nested = assets.join("inside.png");
+        std::fs::write(&nested, b"approved nested").unwrap();
+        let validated_nested = nested.canonicalize().unwrap();
+        std::fs::rename(&assets, session.join("old-assets")).unwrap();
+        symlink(&outside, &assets).unwrap();
+        assert!(open_approved_image_file(&validated_nested).is_err());
     }
 
     #[test]

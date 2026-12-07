@@ -20,6 +20,9 @@ sha2 = "0.10"
 # uuid 已经把它带进了工作区,不是新下载
 sha1_smol = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Linux 废纸篓:freedesktop Trash spec 的纯库实现
 # (macOS 走 Finder/osascript,行为已验证不动)
 [target.'cfg(target_os = "linux")'.dependencies]

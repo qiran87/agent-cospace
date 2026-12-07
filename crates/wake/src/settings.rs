@@ -2,6 +2,8 @@ use crate::i18n::t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+#[cfg(unix)]
+use gpui_component::input::{Input, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::switch::Switch;
 use gpui_component::{
@@ -24,6 +26,8 @@ use crate::workbench::{
     OpenAbout, OpenSettings, OpenUpdates, Workbench,
 };
 use crate::{theme, theme::AppearancePreference};
+#[cfg(unix)]
+use agent_cospace_daemon::ipc::{Request as ArchiveRequest, Response as ArchiveResponse};
 use std::rc::Rc;
 
 const SETTINGS_SIDEBAR_W: Zpx = Zpx(180.);
@@ -73,6 +77,8 @@ pub(crate) enum SettingsPage {
     MemoryLocations,
     Remotes,
     Connect,
+    #[cfg(unix)]
+    Company,
     Data,
     Updates,
     About,
@@ -312,6 +318,72 @@ pub(crate) struct SettingsView {
     /// notify),不在 render 里每帧算——原先 hover 一下就重查一遍库(2026-09-22 /simplify)
     locations: LocationSettingsSnapshot,
     memory_locations: MemoryLocationSettingsSnapshot,
+    #[cfg(unix)]
+    archive: Option<ArchiveResponse>,
+    #[cfg(unix)]
+    archive_error: Option<String>,
+    #[cfg(unix)]
+    archive_busy: bool,
+    #[cfg(unix)]
+    local_delete_pending: Option<String>,
+    #[cfg(unix)]
+    archive_custom_agent: String,
+    #[cfg(unix)]
+    archive_custom_root_input: Entity<InputState>,
+    #[cfg(unix)]
+    archive_new_data_root_input: Entity<InputState>,
+    #[cfg(unix)]
+    archive_relocate_pending: Option<String>,
+    #[cfg(unix)]
+    share_preview: Option<agent_cospace_daemon::sharing::SharePreview>,
+    #[cfg(unix)]
+    company_status: Option<agent_cospace_daemon::connection::ConnectionStatus>,
+    #[cfg(unix)]
+    company_projects: Vec<agent_cospace_daemon::connection::Project>,
+    #[cfg(unix)]
+    company_presence: Option<serde_json::Value>,
+    #[cfg(unix)]
+    company_cancel_pending: Option<String>,
+    #[cfg(unix)]
+    company_active_project: Option<String>,
+    #[cfg(unix)]
+    company_publications: Vec<agent_cospace_daemon::connection::Publication>,
+    #[cfg(unix)]
+    company_detail: Option<serde_json::Value>,
+    #[cfg(unix)]
+    company_detail_id: Option<String>,
+    #[cfg(unix)]
+    company_search_results: Option<serde_json::Value>,
+    #[cfg(unix)]
+    company_search_input: Entity<InputState>,
+    #[cfg(unix)]
+    company_page_open: bool,
+    #[cfg(unix)]
+    company_view_generation: u64,
+    #[cfg(unix)]
+    company_bindings: Vec<agent_cospace_archive::LocalShareBinding>,
+    #[cfg(unix)]
+    company_uploads: Vec<agent_cospace_archive::CompanyUploadStatus>,
+    #[cfg(unix)]
+    company_suppressed: Vec<agent_cospace_archive::SuppressedSource>,
+    #[cfg(unix)]
+    company_exclusions: Vec<agent_cospace_archive::ExcludedSource>,
+    #[cfg(unix)]
+    withdraw_pending: Option<String>,
+    #[cfg(unix)]
+    share_target_project: Option<String>,
+    #[cfg(unix)]
+    share_history_mode: String,
+    #[cfg(unix)]
+    share_excluded: std::collections::HashSet<String>,
+    #[cfg(unix)]
+    company_url_input: Entity<InputState>,
+    #[cfg(unix)]
+    company_username_input: Entity<InputState>,
+    #[cfg(unix)]
+    company_password_input: Entity<InputState>,
+    #[cfg(unix)]
+    company_new_password_input: Entity<InputState>,
     /// 上次挪 traffic light 时的缩放档位(`ui_zoom::changed`)
     zoom: u16,
     _workbench_observer: Option<Subscription>,
@@ -373,6 +445,33 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(unix)]
+        let company_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://company.example"));
+        #[cfg(unix)]
+        let archive_custom_root_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("Native session source path")));
+        #[cfg(unix)]
+        let archive_new_data_root_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("New archive data directory")));
+        #[cfg(unix)]
+        let company_username_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("Company username")));
+        #[cfg(unix)]
+        let company_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("Password"))
+                .masked(true)
+        });
+        #[cfg(unix)]
+        let company_new_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("New password for first login, if required"))
+                .masked(true)
+        });
+        #[cfg(unix)]
+        let company_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("Search company project")));
         let observed = workbench.clone();
         // Settings 是在 Workbench::open_settings 的 update 栈内创建的；此处
         // 立即 observe 会尝试反读仍被独占借用的 Workbench，触发 double lease。
@@ -381,8 +480,71 @@ impl SettingsView {
             this.refresh_snapshots(observed.read(cx));
             this._workbench_observer = Some(cx.observe(&observed, |this, workbench, cx| {
                 this.refresh_snapshots(workbench.read(cx));
+                #[cfg(unix)]
+                {
+                    let company_open = workbench.read(cx).settings_page() == SettingsPage::Company;
+                    if company_open != this.company_page_open {
+                        this.company_page_open = company_open;
+                        this.company_view_generation = this.company_view_generation.wrapping_add(1);
+                        this.company_projects.clear();
+                        this.company_presence = None;
+                        this.company_active_project = None;
+                        this.company_publications.clear();
+                        this.company_detail = None;
+                        this.company_detail_id = None;
+                        this.company_search_results = None;
+                        if company_open && this.company_status.is_some() && !this.archive_busy {
+                            this.archive_request(
+                                ArchiveRequest::CompanyValidate {
+                                    project_id: None,
+                                    publication_id: None,
+                                },
+                                cx,
+                            );
+                        }
+                    }
+                }
                 cx.notify()
             }));
+            #[cfg(unix)]
+            {
+                this.company_page_open =
+                    this.workbench.read(cx).settings_page() == SettingsPage::Company;
+                this.archive_request(ArchiveRequest::LocalSessions, cx);
+                cx.spawn(async move |this, cx| loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(5))
+                        .await;
+                    if this
+                        .update(cx, |this, cx| {
+                            if !this.archive_busy {
+                                let company_open = this.workbench.read(cx).settings_page()
+                                    == SettingsPage::Company
+                                    && this.company_status.is_some();
+                                this.archive_request(
+                                    if company_open {
+                                        ArchiveRequest::CompanyValidate {
+                                            project_id: this.company_active_project.clone(),
+                                            publication_id: this.company_detail_id.clone(),
+                                        }
+                                    } else if this.workbench.read(cx).settings_page()
+                                        == SettingsPage::Data
+                                    {
+                                        ArchiveRequest::LocalSessions
+                                    } else {
+                                        ArchiveRequest::Sources
+                                    },
+                                    cx,
+                                );
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                })
+                .detach();
+            }
             cx.notify();
         });
         Self {
@@ -403,6 +565,72 @@ impl SettingsView {
                 rows: Vec::new(),
                 diverged: false,
             },
+            #[cfg(unix)]
+            archive: None,
+            #[cfg(unix)]
+            archive_error: None,
+            #[cfg(unix)]
+            archive_busy: false,
+            #[cfg(unix)]
+            local_delete_pending: None,
+            #[cfg(unix)]
+            archive_custom_agent: "codex".into(),
+            #[cfg(unix)]
+            archive_custom_root_input,
+            #[cfg(unix)]
+            archive_new_data_root_input,
+            #[cfg(unix)]
+            archive_relocate_pending: None,
+            #[cfg(unix)]
+            share_preview: None,
+            #[cfg(unix)]
+            company_status: None,
+            #[cfg(unix)]
+            company_projects: Vec::new(),
+            #[cfg(unix)]
+            company_presence: None,
+            #[cfg(unix)]
+            company_cancel_pending: None,
+            #[cfg(unix)]
+            company_active_project: None,
+            #[cfg(unix)]
+            company_publications: Vec::new(),
+            #[cfg(unix)]
+            company_detail: None,
+            #[cfg(unix)]
+            company_detail_id: None,
+            #[cfg(unix)]
+            company_search_results: None,
+            #[cfg(unix)]
+            company_search_input,
+            #[cfg(unix)]
+            company_page_open: false,
+            #[cfg(unix)]
+            company_view_generation: 0,
+            #[cfg(unix)]
+            company_bindings: Vec::new(),
+            #[cfg(unix)]
+            company_uploads: Vec::new(),
+            #[cfg(unix)]
+            company_suppressed: Vec::new(),
+            #[cfg(unix)]
+            company_exclusions: Vec::new(),
+            #[cfg(unix)]
+            withdraw_pending: None,
+            #[cfg(unix)]
+            share_target_project: None,
+            #[cfg(unix)]
+            share_history_mode: "new".into(),
+            #[cfg(unix)]
+            share_excluded: Default::default(),
+            #[cfg(unix)]
+            company_url_input,
+            #[cfg(unix)]
+            company_username_input,
+            #[cfg(unix)]
+            company_password_input,
+            #[cfg(unix)]
+            company_new_password_input,
             _workbench_observer: None,
         }
     }
@@ -418,6 +646,8 @@ impl SettingsView {
         let theme = cx.theme();
         let active = self.workbench.read(cx).settings_page() == page;
         let workbench = self.workbench.clone();
+        #[cfg(unix)]
+        let settings = cx.entity();
         h_flex()
             .id(id)
             .h(zpx(34.))
@@ -438,6 +668,12 @@ impl SettingsView {
             })
             .on_click(move |_, _, cx| {
                 workbench.update(cx, |this, cx| this.select_settings_page(page, cx));
+                #[cfg(unix)]
+                if page == SettingsPage::Data {
+                    settings.update(cx, |this, cx| {
+                        this.archive_request(ArchiveRequest::LocalSessions, cx)
+                    });
+                }
             })
             .child(lead_slot(LEAD_BOX, icon(icon_path).with_size(NAV_ICON)))
             // 放大档位下侧栏可能比标签窄:单行截断,行高是定的,换成两行会压到下一项
@@ -536,6 +772,22 @@ impl SettingsView {
                                 SettingsPage::Connect,
                                 cx,
                             ))
+                            .when(cfg!(unix), |this| {
+                                #[cfg(unix)]
+                                {
+                                    this.child(self.render_nav_item(
+                                        "settings-company-nav",
+                                        t("Company"),
+                                        "icons/server.svg",
+                                        SettingsPage::Company,
+                                        cx,
+                                    ))
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    this
+                                }
+                            })
                             .child(self.render_nav_item(
                                 "settings-data-nav",
                                 t("Data"),
@@ -796,6 +1048,2107 @@ impl SettingsView {
         )
     }
 
+    #[cfg(unix)]
+    fn prompt_company_export(
+        &mut self,
+        project_id: String,
+        publication_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.archive_busy {
+            return;
+        }
+        let start = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let suggested = format!("company-{}-dataset", publication_id);
+        let prompt = cx.prompt_for_new_path(&start, Some(&suggested));
+        let view = cx.entity();
+        self.archive_busy = true;
+        cx.notify();
+        window
+            .spawn(cx, async move |cx| {
+                let path = match prompt.await {
+                    Ok(Ok(Some(path))) => path,
+                    _ => {
+                        let _ = view.update(cx, |this, cx| {
+                            this.archive_busy = false;
+                            cx.notify();
+                        });
+                        return;
+                    }
+                };
+                let destination = path.to_string_lossy().into_owned();
+                let result = cx
+                    .background_spawn(async move {
+                        crate::local_archive::request(&ArchiveRequest::CompanyExport {
+                            project_id,
+                            publication_id,
+                            destination,
+                        })
+                    })
+                    .await;
+                let _ = view.update(cx, |this, cx| {
+                    this.archive_busy = false;
+                    cx.notify();
+                });
+                cx.update(|window, cx| {
+                    window.push_notification(
+                        match result {
+                            Ok(_) => gpui_component::notification::Notification::success(
+                                crate::tf!("Exported to {}", path.display()),
+                            ),
+                            Err(error) => gpui_component::notification::Notification::error(
+                                crate::tf!("Export failed: {}", error),
+                            ),
+                        },
+                        cx,
+                    );
+                })
+                .ok();
+            })
+            .detach();
+    }
+
+    #[cfg(unix)]
+    fn relocate_archive_data(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.archive_busy {
+            return;
+        }
+        let selected = path.trim().to_string();
+        if selected.is_empty() {
+            self.archive_error = Some(t("Enter a new absolute archive data directory").into());
+            cx.notify();
+            return;
+        }
+        if self.archive_relocate_pending.as_deref() != Some(selected.as_str()) {
+            self.archive_relocate_pending = Some(selected);
+            self.archive_error = None;
+            cx.notify();
+            return;
+        }
+        self.archive_relocate_pending = None;
+        self.archive_busy = true;
+        self.archive_error = None;
+        cx.notify();
+        let work = cx.background_spawn(async move {
+            crate::local_archive::relocate_data(std::path::Path::new(&selected))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.archive_busy = false;
+                match result {
+                    Ok(response) => {
+                        this.archive = Some(response);
+                        this.workbench.update(cx, |workbench, cx| {
+                            workbench.archive_sources_changed(cx);
+                            workbench.archive_local_state_changed(cx);
+                        });
+                        this.archive_request(ArchiveRequest::LocalSessions, cx);
+                    }
+                    Err(error) => this.archive_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn archive_request(&mut self, request: ArchiveRequest, cx: &mut Context<Self>) {
+        if self.archive_busy {
+            return;
+        }
+        if matches!(request, ArchiveRequest::PreviewShare { .. }) {
+            self.share_preview = None;
+            self.share_excluded.clear();
+        }
+        self.archive_busy = true;
+        self.archive_error = None;
+        cx.notify();
+        let sources_changed = !matches!(
+            request,
+            ArchiveRequest::Sources
+                | ArchiveRequest::LocalSessions
+                | ArchiveRequest::LocalHide { .. }
+                | ArchiveRequest::LocalUnhide { .. }
+                | ArchiveRequest::LocalDelete { .. }
+                | ArchiveRequest::LocalRecollect { .. }
+                | ArchiveRequest::Scan
+                | ArchiveRequest::PreviewShare { .. }
+                | ArchiveRequest::CompanyStatus
+                | ArchiveRequest::CompanyLogin { .. }
+                | ArchiveRequest::CompanyProjects
+                | ArchiveRequest::CompanyPublications { .. }
+                | ArchiveRequest::CompanyDetail { .. }
+                | ArchiveRequest::CompanySearch { .. }
+                | ArchiveRequest::CompanyValidate { .. }
+                | ArchiveRequest::CompanyConfirmShare { .. }
+                | ArchiveRequest::CompanyReconfirmShare { .. }
+                | ArchiveRequest::CompanyWithdraw { .. }
+                | ArchiveRequest::CompanyReshare { .. }
+                | ArchiveRequest::CompanyManualInclude { .. }
+                | ArchiveRequest::CompanyExclude { .. }
+                | ArchiveRequest::CompanySyncNow
+                | ArchiveRequest::CompanyBindingState { .. }
+                | ArchiveRequest::CompanyLogout
+        );
+        let company_login = matches!(request, ArchiveRequest::CompanyLogin { .. });
+        let local_state_changed = matches!(
+            request,
+            ArchiveRequest::LocalHide { .. }
+                | ArchiveRequest::LocalUnhide { .. }
+                | ArchiveRequest::LocalDelete { .. }
+                | ArchiveRequest::LocalRecollect { .. }
+        );
+        let company_logout = matches!(request, ArchiveRequest::CompanyLogout);
+        let company_projects = matches!(request, ArchiveRequest::CompanyProjects);
+        let publications_project = match &request {
+            ArchiveRequest::CompanyPublications { project_id } => Some(project_id.clone()),
+            _ => None,
+        };
+        let company_detail = matches!(request, ArchiveRequest::CompanyDetail { .. });
+        let requested_detail_id = match &request {
+            ArchiveRequest::CompanyDetail { publication_id } => Some(publication_id.clone()),
+            _ => None,
+        };
+        let company_search = matches!(request, ArchiveRequest::CompanySearch { .. });
+        let company_confirm = matches!(
+            request,
+            ArchiveRequest::CompanyConfirmShare { .. }
+                | ArchiveRequest::CompanyReconfirmShare { .. }
+        );
+        let company_withdraw = matches!(request, ArchiveRequest::CompanyWithdraw { .. });
+        let company_reshare = matches!(request, ArchiveRequest::CompanyReshare { .. });
+        let company_manual_include = matches!(request, ArchiveRequest::CompanyManualInclude { .. });
+        let company_exclude = matches!(request, ArchiveRequest::CompanyExclude { .. });
+        let validated_project = match &request {
+            ArchiveRequest::CompanyValidate { project_id, .. } => Some(project_id.clone()),
+            _ => None,
+        };
+        let validated_detail = matches!(
+            &request,
+            ArchiveRequest::CompanyValidate {
+                publication_id: Some(_),
+                ..
+            }
+        );
+        let company_request = company_login
+            || company_logout
+            || company_projects
+            || publications_project.is_some()
+            || company_detail
+            || matches!(request, ArchiveRequest::CompanyExport { .. })
+            || company_search
+            || matches!(
+                request,
+                ArchiveRequest::CompanyValidate { .. }
+                    | ArchiveRequest::CompanyConfirmShare { .. }
+                    | ArchiveRequest::CompanyReconfirmShare { .. }
+                    | ArchiveRequest::CompanyWithdraw { .. }
+                    | ArchiveRequest::CompanyReshare { .. }
+                    | ArchiveRequest::CompanyManualInclude { .. }
+                    | ArchiveRequest::CompanyExclude { .. }
+                    | ArchiveRequest::CompanySyncNow
+                    | ArchiveRequest::CompanyBindingState { .. }
+            );
+        let view_generation = self.company_view_generation;
+        let task = cx.background_spawn(async move { crate::local_archive::request(&request) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.archive_busy = false;
+                if company_request
+                    && !company_login
+                    && !company_logout
+                    && view_generation != this.company_view_generation
+                {
+                    if this.company_page_open && this.company_status.is_some() {
+                        this.archive_request(
+                            ArchiveRequest::CompanyValidate {
+                                project_id: None,
+                                publication_id: None,
+                            },
+                            cx,
+                        );
+                    }
+                    return;
+                }
+                match result {
+                    Ok(response) => {
+                        this.company_status = response.company_status.clone();
+                        this.company_bindings = response.company_bindings.clone();
+                        this.company_uploads = response.company_uploads.clone();
+                        this.company_suppressed = response.company_suppressed.clone();
+                        this.company_exclusions = response.company_exclusions.clone();
+                        if response
+                            .company_sync
+                            .as_ref()
+                            .is_some_and(|sync| sync.resync_required)
+                        {
+                            this.company_projects.clear();
+                            this.company_publications.clear();
+                            this.company_detail = None;
+                            this.company_search_results = None;
+                        }
+                        if company_logout || company_login {
+                            this.company_active_project = None;
+                            this.company_presence = None;
+                            this.company_cancel_pending = None;
+                            this.company_publications.clear();
+                            this.company_detail = None;
+                            this.company_detail_id = None;
+                            this.company_search_results = None;
+                        }
+                        if company_logout {
+                            this.company_projects.clear();
+                            this.company_presence = None;
+                        } else if company_projects
+                            || validated_project.is_some()
+                            || !response.company_projects.is_empty()
+                        {
+                            this.company_projects = response.company_projects.clone();
+                            if company_projects {
+                                this.company_presence = response.company_presence.clone();
+                            }
+                        }
+                        if let Some(Some(_)) = &validated_project {
+                            this.company_publications = response.company_publications.clone();
+                        }
+                        if validated_detail {
+                            this.company_detail = response.company_detail.clone();
+                        }
+                        if let Some(project_id) = &publications_project {
+                            this.company_active_project = Some(project_id.clone());
+                            this.company_publications = response.company_publications.clone();
+                            this.company_detail = None;
+                            this.company_detail_id = None;
+                            this.company_search_results = None;
+                        }
+                        if company_detail {
+                            this.company_detail = response.company_detail.clone();
+                            this.company_detail_id = requested_detail_id;
+                        }
+                        if company_search {
+                            this.company_search_results = response.company_search_results.clone();
+                        }
+                        if company_confirm {
+                            this.share_target_project = None;
+                            this.share_preview = None;
+                            this.share_excluded.clear();
+                        }
+                        if company_withdraw {
+                            this.company_publications = response.company_publications.clone();
+                            this.company_detail = None;
+                            this.company_detail_id = None;
+                            this.withdraw_pending = None;
+                        }
+                        if company_reshare || company_manual_include || company_exclude {
+                            this.share_preview = None;
+                            this.share_target_project = None;
+                        }
+                        if let Some(preview) = &response.share_preview {
+                            this.share_preview = Some(preview.clone());
+                        }
+                        this.archive_error =
+                            (!response.warnings.is_empty()).then(|| response.warnings.join("; "));
+                        this.archive = Some(response);
+                        if local_state_changed {
+                            this.local_delete_pending = None;
+                            this.workbench.update(cx, |workbench, cx| {
+                                workbench.archive_local_state_changed(cx)
+                            });
+                        }
+                        if company_login {
+                            this.archive_request(ArchiveRequest::CompanyProjects, cx);
+                        }
+                        if sources_changed {
+                            this.workbench
+                                .update(cx, |workbench, cx| workbench.archive_sources_changed(cx));
+                        }
+                    }
+                    Err(error) => {
+                        this.archive_error = Some(error.to_string());
+                        if company_request {
+                            this.company_projects.clear();
+                            this.company_presence = None;
+                            this.company_active_project = None;
+                            this.company_publications.clear();
+                            this.company_detail = None;
+                            this.company_detail_id = None;
+                            this.company_search_results = None;
+                            if let Some(status) = &mut this.company_status {
+                                status.state =
+                                    if error.to_string().contains("recovery isolation") {
+                                        "recovery_isolated"
+                                    } else {
+                                        "offline_or_unauthorized"
+                                    }
+                                    .into();
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[cfg(unix)]
+    fn render_share_preview(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let mut rows = vec![section_title(t("Company sharing preview"), cx)
+            .pt(SPACE_MD)
+            .into_any_element()];
+        let selected = self
+            .workbench
+            .read(cx)
+            .selected_project_directory()
+            .map(str::to_owned);
+        let Some(directory) = selected else {
+            rows.push(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(t(
+                        "Select a local project in the library to preview its sessions.",
+                    ))
+                    .into_any_element(),
+            );
+            return rows;
+        };
+        let action_directory = directory.clone();
+        let preview_button = settings_button(
+            Button::new("company-share-preview")
+                .label(t("Preview sessions"))
+                .disabled(self.archive_busy),
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.archive_request(
+                ArchiveRequest::PreviewShare {
+                    directory: action_directory.clone(),
+                },
+                cx,
+            );
+        }));
+        rows.push(
+            settings_info_card(
+                t("Selected local project"),
+                vec![
+                    div()
+                        .text_size(FONT_CAPTION)
+                        .text_color(theme.muted_foreground)
+                        .child(tilde_path(&directory))
+                        .into_any_element(),
+                    div()
+                        .text_size(FONT_CAPTION)
+                        .text_color(theme.muted_foreground)
+                        .child(t("Preview only. No company binding or upload is created."))
+                        .into_any_element(),
+                ],
+                preview_button.into_any_element(),
+                zpx(96.),
+                cx,
+            )
+            .into_any_element(),
+        );
+        if let Some(preview) = &self.share_preview {
+            rows.push(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(crate::tf!(
+                        "{} complete sessions · {} unclassified · {} outside this directory",
+                        preview.candidates.len(),
+                        preview.unclassified_sessions,
+                        preview.outside_directory_sessions
+                    ))
+                    .into_any_element(),
+            );
+            rows.push(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.danger)
+                    .child(t("A complete session may discuss other directories or projects. Review each session before sharing."))
+                    .into_any_element(),
+            );
+            for candidate in &preview.candidates {
+                rows.push(
+                    settings_info_card(
+                        candidate.title.clone(),
+                        vec![div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(theme.muted_foreground)
+                            .child(crate::tf!(
+                                "{} · {} revisions · {}",
+                                candidate.agent,
+                                candidate.revision_count,
+                                tilde_path(&candidate.initial_working_directory)
+                            ))
+                            .into_any_element()],
+                        div().into_any_element(),
+                        zpx(64.),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        rows
+    }
+
+    #[cfg(unix)]
+    fn company_message_card(message: &serde_json::Value, title: String, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let mut content = Vec::<AnyElement>::new();
+        let text = message.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        content.push(
+            div()
+                .text_size(FONT_CAPTION)
+                .text_color(theme.foreground)
+                .child(text.to_owned())
+                .into_any_element(),
+        );
+        if let Some(thinking) = message
+            .get("thinking")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            content.push(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{}: {thinking}", t("Thinking")))
+                    .into_any_element(),
+            );
+        }
+        if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+            for call in calls {
+                let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                let input = call
+                    .get("input")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| call.get("input_preview").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                let output = call.get("output").and_then(|v| v.as_str()).unwrap_or("");
+                content.push(
+                    div()
+                        .text_size(FONT_CAPTION)
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{name}\n{input}\n{output}"))
+                        .into_any_element(),
+                );
+            }
+        }
+        if let Some(images) = message.get("images").and_then(|v| v.as_array()) {
+            let mut remaining_bytes = 64 * 1024 * 1024;
+            let mut remaining_pixels = 96_000_000;
+            let mut unavailable = 0;
+            for image in images {
+                let attachment =
+                    serde_json::from_value::<wake_core::models::ImageAttachment>(image.clone());
+                let Ok(attachment) = attachment else {
+                    unavailable += 1;
+                    continue;
+                };
+                if attachment.bytes.len() > remaining_bytes {
+                    unavailable += 1;
+                    continue;
+                }
+                let preview =
+                    crate::workbench::image_format_of(&attachment.media_type).and_then(|format| {
+                        crate::workbench::image_probe(&attachment.bytes, format)
+                            .map(|probe| (format, probe))
+                    });
+                let Some((format, probe)) = preview else {
+                    unavailable += 1;
+                    continue;
+                };
+                if probe.decoded_pixels > remaining_pixels {
+                    unavailable += 1;
+                    continue;
+                }
+                remaining_bytes -= attachment.bytes.len();
+                remaining_pixels -= probe.decoded_pixels;
+                let scale = (420. / probe.dims.0 as f32)
+                    .min(240. / probe.dims.1 as f32)
+                    .min(1.);
+                let preview = gpui::Image::from_bytes(format, attachment.bytes);
+                content.push(
+                    gpui::img(std::sync::Arc::new(preview))
+                        .w(zpx(probe.dims.0 as f32 * scale))
+                        .h(zpx(probe.dims.1 as f32 * scale))
+                        .into_any_element(),
+                );
+            }
+            if unavailable > 0 {
+                content.push(
+                    div()
+                        .text_size(FONT_CAPTION)
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{}: {unavailable}", t("Image preview unavailable")))
+                        .into_any_element(),
+                );
+            }
+        }
+        if message.get("truncated").and_then(|v| v.as_bool()) == Some(true) {
+            content.push(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.danger)
+                    .child(t("Native message was truncated"))
+                    .into_any_element(),
+            );
+        }
+        settings_info_card(title, content, div().into_any_element(), zpx(76.), cx)
+            .into_any_element()
+    }
+
+    #[cfg(unix)]
+    fn render_company(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some(status) = &self.company_status {
+            rows.push(
+                settings_info_card(
+                    t("Current company connection"),
+                    vec![
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{} · {}", status.username, status.server_url))
+                            .into_any_element(),
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "{} · {}",
+                                match status.state.as_str() {
+                                    "recovery_isolated" => t("Recovery isolation in progress"),
+                                    "instance_changed" => t("Connected to another company instance. Confirm account and sharing again."),
+                                    "restore_changed" => t("Company data was restored. Confirm recovery sync before sharing again."),
+                                    "confirmation_required" => t("Confirm company connection and sharing again."),
+                                    _ => &status.state,
+                                },
+                                status.server_instance_id
+                            ))
+                            .into_any_element(),
+                    ],
+                    h_flex()
+                        .gap(SPACE_SM)
+                        .child(
+                            settings_button(
+                                Button::new("company-refresh-projects")
+                                    .label(t("Refresh projects"))
+                                    .disabled(self.archive_busy),
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.archive_request(ArchiveRequest::CompanyProjects, cx)
+                            })),
+                        )
+                        .child(
+                            settings_button(
+                                Button::new("company-logout")
+                                    .label(t("Sign out"))
+                                    .disabled(self.archive_busy),
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.archive_request(ArchiveRequest::CompanyLogout, cx)
+                            })),
+                        )
+                        .into_any_element(),
+                    zpx(96.),
+                    cx,
+                )
+                .into_any_element(),
+            );
+            if let Some(presence) = &self.company_presence {
+                let registered = presence
+                    .get("registered_devices")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                let online = presence
+                    .get("online_devices")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                let accounts = presence
+                    .get("enabled_accounts")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                let mut details = vec![div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "{}: {registered} · {}: {online} · {}: {accounts}",
+                        t("Registered devices"),
+                        t("Online devices"),
+                        t("Enabled accounts")
+                    ))
+                    .into_any_element()];
+                if let Some(devices) = presence
+                    .get("devices")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for device in devices {
+                        let user = device
+                            .get("username")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let label = device
+                            .get("label")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let state = if device.get("online").and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                        {
+                            t("Online")
+                        } else if device.get("revoked").and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                        {
+                            t("Revoked")
+                        } else {
+                            t("Offline")
+                        };
+                        details.push(
+                            div()
+                                .text_size(FONT_CAPTION)
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{user} · {label} · {state}"))
+                                .into_any_element(),
+                        );
+                    }
+                }
+                rows.push(
+                    settings_info_card(
+                        t("Company devices"),
+                        details,
+                        settings_button(
+                            Button::new("company-refresh-presence")
+                                .label(t("Refresh"))
+                                .disabled(self.archive_busy),
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.archive_request(ArchiveRequest::CompanyProjects, cx)
+                        }))
+                        .into_any_element(),
+                        zpx(64.),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+            for (ix, project) in self.company_projects.iter().enumerate() {
+                let project_id = project.id.clone();
+                let share_project = project.id.clone();
+                let local_directory = self
+                    .workbench
+                    .read(cx)
+                    .selected_project_directory()
+                    .map(str::to_owned);
+                rows.push(
+                    settings_info_card(
+                        project.name.clone(),
+                        vec![div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "{} · {}",
+                                project.role,
+                                if project.archived {
+                                    t("Archived").to_string()
+                                } else {
+                                    t("Active").to_string()
+                                }
+                            ))
+                            .into_any_element()],
+                        h_flex()
+                            .gap(SPACE_SM)
+                            .child(
+                                settings_button(
+                                    Button::new(("company-project-view", ix))
+                                        .label(t("Open project"))
+                                        .disabled(self.archive_busy),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.archive_request(
+                                            ArchiveRequest::CompanyPublications {
+                                                project_id: project_id.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .when(
+                                local_directory.is_some()
+                                    && !project.archived
+                                    && matches!(project.role.as_str(), "manager" | "member"),
+                                |row| {
+                                    let directory = local_directory.clone().unwrap();
+                                    row.child(
+                                        settings_button(
+                                            Button::new(("company-project-share", ix))
+                                                .label(t("Review sharing"))
+                                                .disabled(self.archive_busy),
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.share_target_project =
+                                                    Some(share_project.clone());
+                                                this.share_history_mode = "new".into();
+                                                this.archive_request(
+                                                    ArchiveRequest::PreviewShare {
+                                                        directory: directory.clone(),
+                                                    },
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                },
+                            )
+                            .into_any_element(),
+                        zpx(64.),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+            if let (Some(target), Some(preview)) = (&self.share_target_project, &self.share_preview)
+            {
+                let preview_binding = self.company_bindings.iter().find(|binding| {
+                    binding.server_instance_id == status.server_instance_id
+                        && binding.restore_epoch == status.restore_epoch
+                        && binding.state != "cancelled"
+                        && binding.project_id == *target
+                        && binding.user_id == status.user_id
+                        && binding.device_id == status.device_id
+                        && binding.local_directory == preview.directory
+                });
+                let reconnect_binding =
+                    preview_binding.filter(|binding| binding.state == "suspended");
+                let needs_confirmation = preview_binding.is_none() || reconnect_binding.is_some();
+                if let Some(project) = self
+                    .company_projects
+                    .iter()
+                    .find(|project| &project.id == target)
+                {
+                    rows.push(
+                        section_title(
+                            if !needs_confirmation {
+                                t("Review sharing")
+                            } else {
+                                t("Confirm company sharing")
+                            },
+                            cx,
+                        )
+                        .pt(SPACE_MD)
+                        .into_any_element(),
+                    );
+                    rows.push(settings_info_card(project.name.clone(), vec![
+                        div().text_size(FONT_CAPTION).text_color(theme.muted_foreground)
+                            .child(format!("{} · {}", status.username, status.server_url)).into_any_element(),
+                        div().text_size(FONT_CAPTION).text_color(theme.muted_foreground)
+                            .child(tilde_path(&preview.directory)).into_any_element(),
+                        div().text_size(FONT_CAPTION).text_color(theme.danger)
+                            .child(t("A complete session may discuss other directories or projects. Review each session before sharing.")).into_any_element(),
+                        div().text_size(FONT_CAPTION).text_color(theme.muted_foreground)
+                            .child(t("Sharing includes raw events, tool output and archived attachments for each included session.")).into_any_element(),
+                    ], div().into_any_element(), zpx(124.), cx).into_any_element());
+                    if reconnect_binding.is_some() {
+                        rows.push(div().text_size(FONT_CAPTION).text_color(theme.danger)
+                            .child(t("The old binding will be closed on the server before a new binding starts. Existing company copies remain until withdrawn separately."))
+                            .into_any_element());
+                    }
+                    if needs_confirmation {
+                        rows.push(
+                            h_flex()
+                                .gap(SPACE_SM)
+                                .child(
+                                    settings_button(
+                                        Button::new("company-share-mode-new")
+                                            .label(t("Only new sessions"))
+                                            .selected(self.share_history_mode == "new"),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.share_history_mode = "new".into();
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    settings_button(
+                                        Button::new("company-share-mode-all")
+                                            .label(t("Existing and new sessions"))
+                                            .selected(self.share_history_mode == "all"),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.share_history_mode = "all".into();
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .into_any_element(),
+                        );
+                        rows.push(div().text_size(FONT_CAPTION).text_color(theme.muted_foreground)
+                        .child(if self.share_history_mode == "new" {
+                            t("Existing sessions stay local, including later edits. Unknown creation time needs manual inclusion.")
+                        } else {
+                            t("All listed sessions and their complete readable history will be shared unless excluded.")
+                        }).into_any_element());
+                    }
+                    for (ix, candidate) in preview.candidates.iter().enumerate() {
+                        let key = candidate.source_key.clone();
+                        let prior_projects = self
+                            .company_uploads
+                            .iter()
+                            .filter(|upload| {
+                                upload.source_key == key
+                                    && upload.last_confirmed_revision_id.is_some()
+                            })
+                            .filter_map(|upload| {
+                                self.company_bindings
+                                    .iter()
+                                    .find(|binding| binding.binding_id == upload.binding_id)
+                            })
+                            .filter(|binding| binding.project_id != *target)
+                            .map(|binding| {
+                                self.company_projects
+                                    .iter()
+                                    .find(|project| project.id == binding.project_id)
+                                    .map_or_else(
+                                        || binding.project_id.clone(),
+                                        |project| project.name.clone(),
+                                    )
+                            })
+                            .collect::<std::collections::BTreeSet<_>>();
+                        let excluded = self.share_excluded.contains(&key);
+                        let suppressed = self
+                            .company_suppressed
+                            .iter()
+                            .any(|item| item.project_id == *target && item.source_key == key);
+                        let active_binding =
+                            preview_binding.filter(|binding| binding.state == "active");
+                        let binding_active = active_binding.is_some();
+                        let persisted_excluded = preview_binding.is_some_and(|binding| {
+                            binding.state != "suspended" && {
+                                self.company_exclusions.iter().any(|item| {
+                                    item.binding_id == binding.binding_id && item.source_key == key
+                                })
+                            }
+                        });
+                        let already_included = active_binding.is_some_and(|binding| {
+                            self.company_uploads.iter().any(|item| {
+                                item.binding_id == binding.binding_id && item.source_key == key
+                            })
+                        });
+                        let action =
+                            if persisted_excluded {
+                                settings_button(
+                                    Button::new(("company-excluded-session", ix))
+                                        .label(
+                                            if preview_binding
+                                                .is_some_and(|binding| binding.state == "active")
+                                            {
+                                                t("Excluded from future uploads")
+                                            } else {
+                                                t("Awaiting server scope confirmation")
+                                            },
+                                        )
+                                        .disabled(true),
+                                    cx,
+                                )
+                                .into_any_element()
+                            } else if suppressed {
+                                let input = agent_cospace_daemon::connection::ReshareInput {
+                                    project_id: target.clone(),
+                                    local_directory: preview.directory.clone(),
+                                    source_key: key.clone(),
+                                    preview_snapshot_id: preview.snapshot_id.clone(),
+                                };
+                                settings_button(
+                                    Button::new(("company-reshare-session", ix))
+                                        .label(t("Confirm re-share"))
+                                        .disabled(self.archive_busy || !binding_active),
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.archive_request(
+                                        ArchiveRequest::CompanyReshare {
+                                            input: input.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                                .into_any_element()
+                            } else if active_binding
+                                .is_some_and(|binding| binding.history_mode == "new")
+                                && !already_included
+                            {
+                                let input = agent_cospace_daemon::connection::ManualIncludeInput {
+                                    project_id: target.clone(),
+                                    local_directory: preview.directory.clone(),
+                                    source_key: key.clone(),
+                                    preview_snapshot_id: preview.snapshot_id.clone(),
+                                };
+                                settings_button(
+                                    Button::new(("company-manual-include", ix))
+                                        .label(t("Confirm full-history sharing"))
+                                        .disabled(self.archive_busy || excluded),
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.archive_request(
+                                        ArchiveRequest::CompanyManualInclude {
+                                            input: input.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                                .into_any_element()
+                            } else if binding_active {
+                                let input = agent_cospace_daemon::connection::ExcludeInput {
+                                    project_id: target.clone(),
+                                    local_directory: preview.directory.clone(),
+                                    source_key: key.clone(),
+                                    preview_snapshot_id: preview.snapshot_id.clone(),
+                                };
+                                settings_button(
+                                    Button::new(("company-exclude-future", ix))
+                                        .label(t("Exclude future uploads"))
+                                        .disabled(self.archive_busy),
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.archive_request(
+                                        ArchiveRequest::CompanyExclude {
+                                            input: input.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                                .into_any_element()
+                            } else if !needs_confirmation {
+                                settings_button(
+                                    Button::new(("company-wait-binding", ix))
+                                        .label(t("Review after sharing resumes"))
+                                        .disabled(true),
+                                    cx,
+                                )
+                                .into_any_element()
+                            } else {
+                                settings_button(
+                                    Button::new(("company-exclude-session", ix))
+                                        .label(if excluded { t("Include") } else { t("Exclude") }),
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.share_excluded.insert(key.clone()) {
+                                        this.share_excluded.remove(&key);
+                                    }
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                            };
+                        rows.push(
+                            settings_info_card(
+                                candidate.title.clone(),
+                                vec![div()
+                                    .text_size(FONT_CAPTION)
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!(
+                                        "{} · {}",
+                                        candidate.agent, candidate.revision_count
+                                    ))
+                                    .into_any_element(),
+                                    div().text_size(FONT_CAPTION).text_color(if suppressed { theme.danger } else { theme.muted_foreground })
+                                        .child(if suppressed { t("Withdrawn: automatic sharing is blocked. Review the whole session before re-sharing.") } else { "" })
+                                        .into_any_element(),
+                                    div().text_size(FONT_CAPTION).text_color(theme.danger)
+                                        .child(if prior_projects.is_empty() { String::new() } else {
+                                            crate::tf!("Previously published to {}. That copy remains unless separately withdrawn; sharing here also publishes the complete session to this project.", prior_projects.into_iter().collect::<Vec<_>>().join(", "))
+                                        })
+                                        .into_any_element()],
+                                action,
+                                zpx(148.),
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                    if needs_confirmation {
+                        let project_id = target.clone();
+                        let directory = preview.directory.clone();
+                        let preview_snapshot_id = preview.snapshot_id.clone();
+                        let old_binding_id =
+                            reconnect_binding.map(|binding| binding.binding_id.clone());
+                        rows.push(
+                            settings_primary_button(
+                                Button::new("company-confirm-share")
+                                    .label(if old_binding_id.is_some() {
+                                        t("Reconfirm company sharing")
+                                    } else {
+                                        t("Confirm company sharing")
+                                    })
+                                    .disabled(self.archive_busy),
+                                cx,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut excluded_source_keys =
+                                    this.share_excluded.iter().cloned().collect::<Vec<_>>();
+                                excluded_source_keys.sort();
+                                let input = agent_cospace_daemon::connection::ConfirmShareInput {
+                                    project_id: project_id.clone(),
+                                    local_directory: directory.clone(),
+                                    history_mode: this.share_history_mode.clone(),
+                                    excluded_source_keys,
+                                    preview_snapshot_id: preview_snapshot_id.clone(),
+                                };
+                                let request = if let Some(old_binding_id) = &old_binding_id {
+                                    ArchiveRequest::CompanyReconfirmShare {
+                                        old_binding_id: old_binding_id.clone(),
+                                        input,
+                                    }
+                                } else {
+                                    ArchiveRequest::CompanyConfirmShare { input }
+                                };
+                                this.archive_request(request, cx);
+                            }))
+                            .into_any_element(),
+                        );
+                    } else {
+                        rows.push(
+                            div()
+                                .text_size(FONT_CAPTION)
+                                .text_color(theme.muted_foreground)
+                                .child(t(
+                                    "Existing company copies remain until withdrawn separately.",
+                                ))
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+            for (binding_ix, binding) in self
+                .company_bindings
+                .iter()
+                .filter(|binding| {
+                    binding.server_instance_id == status.server_instance_id
+                        && binding.user_id == status.user_id
+                        && binding.device_id == status.device_id
+                })
+                .enumerate()
+            {
+                let binding_id = binding.binding_id.clone();
+                let reconnect_project_id = binding.project_id.clone();
+                let reconnect_directory = binding.local_directory.clone();
+                let project_archived = self
+                    .company_projects
+                    .iter()
+                    .any(|project| project.id == binding.project_id && project.archived);
+                let cancel_binding_id = binding.binding_id.clone();
+                let cancel_armed =
+                    self.company_cancel_pending.as_deref() == Some(binding.binding_id.as_str());
+                let target_state = if binding.state == "active" {
+                    "paused"
+                } else {
+                    "active"
+                }
+                .to_owned();
+                let can_transition = matches!(binding.state.as_str(), "active" | "paused");
+                let state_label = match binding.state.as_str() {
+                    "active" => t("Sharing active"),
+                    "paused" => t("Sharing paused"),
+                    "pending_pause" => t("Waiting for server to pause"),
+                    "pending_resume" => t("Waiting for server to resume"),
+                    "pending_cancel" => t("Waiting for server to cancel"),
+                    "cancelled" => t("Binding cancelled"),
+                    "suspended" if project_archived => {
+                        t("Project read-only; review sharing after unarchive")
+                    }
+                    "suspended" => t("Reconnect requires confirmation"),
+                    _ => t("Sharing state unknown"),
+                };
+                let queued = self
+                    .company_uploads
+                    .iter()
+                    .filter(|item| item.binding_id == binding.binding_id && item.state == "pending")
+                    .count();
+                let blocked = self
+                    .company_uploads
+                    .iter()
+                    .filter(|item| item.binding_id == binding.binding_id && item.state == "blocked")
+                    .count();
+                let withdrawn = self
+                    .company_suppressed
+                    .iter()
+                    .filter(|item| item.project_id == binding.project_id)
+                    .count();
+                let reshare_project = binding.project_id.clone();
+                let reshare_directory = binding.local_directory.clone();
+                let manual_project = binding.project_id.clone();
+                let manual_directory = binding.local_directory.clone();
+                let mut details = vec![
+                    div()
+                        .text_size(FONT_CAPTION)
+                        .text_color(theme.muted_foreground)
+                        .child(tilde_path(&binding.local_directory))
+                        .into_any_element(),
+                    div()
+                        .text_size(FONT_CAPTION)
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "{} · {} pending · {} blocked",
+                            state_label, queued, blocked
+                        ))
+                        .into_any_element(),
+                ];
+                if withdrawn > 0 {
+                    details.push(
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(theme.danger)
+                            .child(format!(
+                                "{}: {withdrawn}",
+                                t("Withdrawn sessions awaiting review")
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                if cancel_armed {
+                    details.push(div().text_size(FONT_CAPTION).text_color(theme.danger)
+                        .child(t("Cancelling stops future uploads. Existing company copies remain until withdrawn separately."))
+                        .into_any_element());
+                }
+                if let Some(receipt) = self
+                    .company_uploads
+                    .iter()
+                    .filter(|item| {
+                        item.binding_id == binding.binding_id && item.last_confirmed_at_ms.is_some()
+                    })
+                    .max_by_key(|item| item.last_confirmed_at_ms)
+                {
+                    let when = receipt
+                        .last_confirmed_at_ms
+                        .and_then(chrono::DateTime::from_timestamp_millis)
+                        .map(|date| date.to_rfc3339())
+                        .unwrap_or_default();
+                    let revision = receipt.last_confirmed_revision_id.as_deref().unwrap_or("");
+                    details.push(
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "{}: {when} · {revision}",
+                                t("Last confirmed upload")
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                if let Some(error) = self
+                    .company_uploads
+                    .iter()
+                    .filter(|item| {
+                        item.binding_id == binding.binding_id && item.last_error.is_some()
+                    })
+                    .max_by_key(|item| item.attempts)
+                    .and_then(|item| item.last_error.as_deref())
+                {
+                    details.push(
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(theme.danger)
+                            .child(format!("{}: {error}", t("Upload issue")))
+                            .into_any_element(),
+                    );
+                }
+                rows.push(
+                    settings_info_card(
+                        t("Confirmed sharing binding"),
+                        details,
+                        h_flex()
+                            .gap(SPACE_SM)
+                            .when(binding.state == "suspended" && !project_archived, |row| {
+                                row.child(
+                                    settings_button(
+                                        Button::new(("company-reconnect-binding", binding_ix))
+                                            .label(t("Review and reconnect"))
+                                            .disabled(self.archive_busy),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.share_target_project =
+                                                Some(reconnect_project_id.clone());
+                                            this.share_history_mode = "new".into();
+                                            this.archive_request(
+                                                ArchiveRequest::PreviewShare {
+                                                    directory: reconnect_directory.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                settings_button(
+                                    Button::new(("company-sync-binding", binding_ix))
+                                        .label(t("Sync now"))
+                                        .disabled(self.archive_busy || binding.state != "active"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.archive_request(ArchiveRequest::CompanySyncNow, cx)
+                                    },
+                                )),
+                            )
+                            .when(can_transition, |row| {
+                                row.child(
+                                    settings_button(
+                                        Button::new(("company-cancel-binding", binding_ix))
+                                            .label(if cancel_armed {
+                                                t("Confirm cancel binding")
+                                            } else {
+                                                t("Cancel binding")
+                                            })
+                                            .disabled(self.archive_busy),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if this.company_cancel_pending.as_deref()
+                                                == Some(cancel_binding_id.as_str())
+                                            {
+                                                this.company_cancel_pending = None;
+                                                this.archive_request(
+                                                    ArchiveRequest::CompanyBindingState {
+                                                        binding_id: cancel_binding_id.clone(),
+                                                        target_state: "cancelled".into(),
+                                                    },
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.company_cancel_pending =
+                                                    Some(cancel_binding_id.clone());
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                settings_button(
+                                    Button::new(("company-state-binding", binding_ix))
+                                        .label(if binding.state == "active" {
+                                            t("Pause sharing")
+                                        } else {
+                                            t("Resume sharing")
+                                        })
+                                        .disabled(self.archive_busy || !can_transition),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.archive_request(
+                                            ArchiveRequest::CompanyBindingState {
+                                                binding_id: binding_id.clone(),
+                                                target_state: target_state.clone(),
+                                            },
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            )
+                            .when(withdrawn > 0, |row| {
+                                row.child(
+                                    settings_button(
+                                        Button::new(("company-review-withdrawn", binding_ix))
+                                            .label(t("Review withdrawn sessions"))
+                                            .disabled(self.archive_busy),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.share_target_project =
+                                                Some(reshare_project.clone());
+                                            this.archive_request(
+                                                ArchiveRequest::PreviewShare {
+                                                    directory: reshare_directory.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(binding.history_mode == "new", |row| {
+                                row.child(
+                                    settings_button(
+                                        Button::new(("company-review-local", binding_ix))
+                                            .label(t("Review local sessions"))
+                                            .disabled(self.archive_busy),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.share_target_project =
+                                                Some(manual_project.clone());
+                                            this.archive_request(
+                                                ArchiveRequest::PreviewShare {
+                                                    directory: manual_directory.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                            .into_any_element(),
+                        zpx(88.),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+            if let Some(project_id) = &self.company_active_project {
+                let search_project = project_id.clone();
+                rows.push(
+                    section_title(t("Company project library"), cx)
+                        .pt(SPACE_MD)
+                        .into_any_element(),
+                );
+                rows.push(
+                    h_flex()
+                        .gap(SPACE_SM)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.company_search_input)),
+                        )
+                        .child(
+                            settings_button(
+                                Button::new("company-search")
+                                    .label(t("Search"))
+                                    .disabled(self.archive_busy),
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let query =
+                                        this.company_search_input.read(cx).text().to_string();
+                                    this.archive_request(
+                                        ArchiveRequest::CompanySearch {
+                                            project_id: search_project.clone(),
+                                            query,
+                                        },
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                );
+                if let Some(results) = self
+                    .company_search_results
+                    .as_ref()
+                    .and_then(|v| v.as_array())
+                {
+                    for (ix, hit) in results.iter().enumerate() {
+                        let title = hit.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                        let snippet = hit.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+                        let id = hit
+                            .get("publication_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        rows.push(
+                            settings_info_card(
+                                title.to_owned(),
+                                vec![div()
+                                    .text_size(FONT_CAPTION)
+                                    .text_color(theme.muted_foreground)
+                                    .child(snippet.to_owned())
+                                    .into_any_element()],
+                                settings_button(
+                                    Button::new(("company-search-hit", ix))
+                                        .label(t("View"))
+                                        .disabled(self.archive_busy),
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.archive_request(
+                                        ArchiveRequest::CompanyDetail {
+                                            publication_id: id.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                                .into_any_element(),
+                                zpx(76.),
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+                for (ix, publication) in self.company_publications.iter().enumerate() {
+                    let id = publication.id.clone();
+                    let export_id = id.clone();
+                    let export_project = project_id.clone();
+                    let own_publication = publication.publisher_user_id == status.user_id;
+                    let withdraw_id = id.clone();
+                    rows.push(
+                        settings_info_card(
+                            publication.title.clone(),
+                            vec![div()
+                                .text_size(FONT_CAPTION)
+                                .text_color(theme.muted_foreground)
+                                .child(crate::tf!("Shared by {}", publication.publisher_user_id))
+                                .into_any_element()],
+                            h_flex()
+                                .gap(SPACE_SM)
+                                .child(
+                                    settings_button(
+                                        Button::new(("company-publication-view", ix))
+                                            .label(t("View"))
+                                            .disabled(self.archive_busy),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.archive_request(
+                                                ArchiveRequest::CompanyDetail {
+                                                    publication_id: id.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    settings_button(
+                                        Button::new(("company-publication-export", ix))
+                                            .label(t("Export dataset"))
+                                            .disabled(self.archive_busy),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.prompt_company_export(
+                                                export_project.clone(),
+                                                export_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .when(own_publication, |row| {
+                                    row.child(
+                                        settings_button(
+                                            Button::new(("company-publication-withdraw", ix))
+                                                .label(t("Withdraw sharing"))
+                                                .disabled(self.archive_busy),
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.withdraw_pending = Some(withdraw_id.clone());
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .into_any_element(),
+                            zpx(76.),
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                if let Some(pending_id) = &self.withdraw_pending {
+                    let pending_id = pending_id.clone();
+                    rows.push(settings_info_card(
+                            t("Confirm withdrawal"),
+                            vec![div().text_size(FONT_CAPTION).text_color(theme.danger)
+                                .child(t("Company readers will immediately lose access. Automatic sharing of this session will stop. A new share requires reviewing the full session again."))
+                                .into_any_element()],
+                            h_flex().gap(SPACE_SM)
+                                .child(settings_button(Button::new("company-withdraw-confirm")
+                                    .label(t("Confirm withdrawal"))
+                                    .disabled(self.archive_busy),cx)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.archive_request(ArchiveRequest::CompanyWithdraw { publication_id: pending_id.clone() }, cx);
+                                    })))
+                                .child(settings_button(Button::new("company-withdraw-cancel")
+                                    .label(t("Cancel")),cx)
+                                    .on_click(cx.listener(|this, _, _, cx| { this.withdraw_pending = None; cx.notify(); })))
+                                .into_any_element(),
+                            zpx(215.),cx).into_any_element());
+                }
+                if let Some(detail) = &self.company_detail {
+                    rows.push(
+                        section_title(t("Company shared conversation"), cx)
+                            .pt(SPACE_MD)
+                            .into_any_element(),
+                    );
+                    if let Some(messages) = detail.get("mainline").and_then(|v| v.as_array()) {
+                        for (ix, message) in messages.iter().enumerate() {
+                            let role = message
+                                .get("role")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown");
+                            rows.push(Self::company_message_card(
+                                message,
+                                format!("{role} · {}", ix + 1),
+                                cx,
+                            ));
+                        }
+                    }
+                    if let Some(sidechains) =
+                        detail.get("sidechain_messages").and_then(|v| v.as_object())
+                    {
+                        for (id, messages) in sidechains {
+                            let label = detail
+                                .get("sidechains")
+                                .and_then(|v| v.as_array())
+                                .and_then(|items| {
+                                    items.iter().find(|item| {
+                                        item.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
+                                    })
+                                })
+                                .and_then(|item| item.get("description").and_then(|v| v.as_str()))
+                                .unwrap_or(id);
+                            rows.push(
+                                section_title(format!("{}: {label}", t("Subagent")), cx)
+                                    .pt(SPACE_MD)
+                                    .into_any_element(),
+                            );
+                            if let Some(messages) = messages.as_array() {
+                                for (ix, message) in messages.iter().enumerate() {
+                                    let role = message
+                                        .get("role")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("unknown");
+                                    rows.push(Self::company_message_card(
+                                        message,
+                                        format!("{role} · {}", ix + 1),
+                                        cx,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            rows.push(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(t("Company login alone does not share local sessions."))
+                    .into_any_element(),
+            );
+        }
+        for (label, input) in [
+            (t("Server URL"), &self.company_url_input),
+            (t("Company username"), &self.company_username_input),
+            (t("Password"), &self.company_password_input),
+            (
+                t("New password for first login, if required"),
+                &self.company_new_password_input,
+            ),
+        ] {
+            rows.push(
+                settings_info_card(
+                    label,
+                    vec![Input::new(input).into_any_element()],
+                    div().into_any_element(),
+                    zpx(70.),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        rows.push(
+            settings_primary_button(
+                Button::new("company-login")
+                    .label(t("Sign in to company"))
+                    .disabled(self.archive_busy),
+                cx,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                let server_url = this.company_url_input.read(cx).text().to_string();
+                let username = this.company_username_input.read(cx).text().to_string();
+                let password = this.company_password_input.read(cx).text().to_string();
+                let new_password = this.company_new_password_input.read(cx).text().to_string();
+                this.company_password_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                this.company_new_password_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                this.archive_request(
+                    ArchiveRequest::CompanyLogin {
+                        server_url,
+                        username,
+                        password,
+                        new_password: (!new_password.is_empty()).then_some(new_password),
+                    },
+                    cx,
+                );
+            }))
+            .into_any_element(),
+        );
+        if let Some(error) = &self.archive_error {
+            rows.push(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.danger)
+                    .child(error.clone())
+                    .into_any_element(),
+            );
+        }
+        Self::rows_page(
+            "settings-company-scroll",
+            t("Company"),
+            t("Sign in, inspect projects, then confirm a local sharing scope."),
+            SPACE_SM,
+            rows,
+            cx,
+        )
+    }
+
+    #[cfg(unix)]
+    fn render_archive_sources(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let mut rows = vec![section_title(t("Local archive"), cx)
+            .pt(SPACE_MD)
+            .into_any_element()];
+        let data_path = agent_cospace_daemon::ipc::default_data_root()
+            .map(|path| tilde_path(&path.to_string_lossy()))
+            .unwrap_or_else(|_| t("Storage location unavailable").to_string());
+        let status = match &self.archive {
+            Some(response) => format!(
+                "{} · {}",
+                crate::tf!("{} archived sessions", response.archived_sessions),
+                data_path
+            ),
+            None => data_path,
+        };
+        let control =
+            if self
+                .archive
+                .as_ref()
+                .is_some_and(|r| r.configured.is_empty() && !r.detected.is_empty())
+            {
+                settings_primary_button(
+                    Button::new("archive-start")
+                        .label(t("Start local collection"))
+                        .disabled(self.archive_busy),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.archive_request(ArchiveRequest::StartDetected, cx)
+                }))
+                .into_any_element()
+            } else {
+                settings_button(
+                    Button::new("archive-refresh")
+                        .label(t("Refresh"))
+                        .disabled(self.archive_busy),
+                    cx,
+                )
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.archive_request(ArchiveRequest::Sources, cx)),
+                )
+                .into_any_element()
+            };
+        rows.push(
+            settings_info_card(
+                t("Agent CoSpace archive"),
+                vec![div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(status)
+                    .into_any_element(),
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(t("Collection stays on this computer. Company sharing needs separate confirmation."))
+                    .into_any_element()],
+                control,
+                zpx(96.),
+                cx,
+            )
+            .into_any_element(),
+        );
+        let requested = self.archive_new_data_root_input.read(cx).text().to_string();
+        let confirming = self.archive_relocate_pending.as_deref() == Some(requested.trim());
+        rows.push(settings_info_card(
+            t("Archive data location"),
+            vec![
+                Input::new(&self.archive_new_data_root_input).into_any_element(),
+                div().text_size(FONT_CAPTION).text_color(theme.muted_foreground)
+                    .child(t("Moving pauses local collection and company uploads. The old archive stays on disk; the new location becomes authoritative only after verification."))
+                    .into_any_element(),
+            ],
+            settings_button(
+                Button::new("archive-relocate-data")
+                    .label(if confirming { t("Confirm move") } else { t("Move archive") })
+                    .disabled(self.archive_busy), cx)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let path = this.archive_new_data_root_input.read(cx).text().to_string();
+                    this.relocate_archive_data(path, cx);
+                })).into_any_element(),
+            zpx(140.), cx,
+        ).into_any_element());
+        if let Some(error) = &self.archive_error {
+            rows.push(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.danger)
+                    .child(error.clone())
+                    .into_any_element(),
+            );
+        }
+        if let Some(response) = &self.archive {
+            let mut sources: Vec<_> = response
+                .detected
+                .iter()
+                .map(|source| {
+                    let enabled = response
+                        .configured
+                        .iter()
+                        .find(|entry| entry.agent == source.agent && entry.root == source.root)
+                        .is_some_and(|entry| entry.enabled);
+                    (
+                        source.agent.clone(),
+                        source.root.clone(),
+                        if source.agent == "opencode" {
+                            t("Session rows from SQLite; no credentials or unrelated sessions")
+                                .to_string()
+                        } else {
+                            t("Native session transcripts and referenced sidechains").to_string()
+                        },
+                        enabled,
+                        true,
+                    )
+                })
+                .collect();
+            for entry in &response.configured {
+                if !sources
+                    .iter()
+                    .any(|row| row.0 == entry.agent && row.1 == entry.root)
+                {
+                    sources.push((
+                        entry.agent.clone(),
+                        entry.root.clone(),
+                        t("Source not currently available").to_string(),
+                        entry.enabled,
+                        false,
+                    ));
+                }
+            }
+            if sources.is_empty() {
+                rows.push(
+                    div()
+                        .text_size(FONT_CAPTION)
+                        .text_color(theme.muted_foreground)
+                        .child(t("No supported session source detected."))
+                        .into_any_element(),
+                );
+            }
+            for (ix, (agent, root, content, enabled, available)) in sources.into_iter().enumerate()
+            {
+                let name = AgentId::from_str(&agent)
+                    .map(|id| id.display_name().to_string())
+                    .unwrap_or_else(|| agent.clone());
+                let action = if enabled {
+                    ArchiveRequest::Disable {
+                        agent: agent.clone(),
+                        root: root.clone(),
+                    }
+                } else {
+                    ArchiveRequest::Enable {
+                        agent: agent.clone(),
+                        root: root.clone(),
+                    }
+                };
+                let button = settings_button(
+                    Button::new(("archive-source", ix))
+                        .label(if enabled { t("Pause") } else { t("Enable") })
+                        .disabled(self.archive_busy || (!enabled && !available)),
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.archive_request(action.clone(), cx);
+                }));
+                rows.push(
+                    settings_info_card(
+                        name,
+                        vec![
+                            div()
+                                .text_size(FONT_CAPTION)
+                                .text_color(theme.muted_foreground)
+                                .child(tilde_path(&root))
+                                .into_any_element(),
+                            div()
+                                .text_size(FONT_CAPTION)
+                                .text_color(theme.muted_foreground)
+                                .child(content)
+                                .into_any_element(),
+                        ],
+                        button.into_any_element(),
+                        zpx(88.),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+                for issue in response
+                    .issues
+                    .iter()
+                    .filter(|issue| issue.agent == agent && issue.root == root)
+                    .take(3)
+                {
+                    let label = match issue.code.as_str() {
+                        "missing_permission" => t("Missing permission"),
+                        "source_unavailable" => t("Source unavailable"),
+                        "source_truncated" => t("Source truncated"),
+                        "parse_error" => t("Parse failed"),
+                        _ => t("Collection failed"),
+                    };
+                    rows.push(
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(theme.danger)
+                            .child(format!("{label}: {}", issue.detail))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        rows.push(
+            section_title(t("Add session source"), cx)
+                .pt(SPACE_MD)
+                .into_any_element(),
+        );
+        rows.push(
+            h_flex()
+                .gap(SPACE_SM)
+                .children(
+                    [
+                        ("codex", "Codex"),
+                        ("claude-code", "Claude Code"),
+                        ("opencode", "OpenCode"),
+                        ("workbuddy", "WorkBuddy"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (agent, label))| {
+                        let selected = self.archive_custom_agent == agent;
+                        settings_button(
+                            Button::new(("archive-custom-agent", index))
+                                .label(label)
+                                .selected(selected),
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.archive_custom_agent = agent.into();
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                    }),
+                )
+                .into_any_element(),
+        );
+        rows.push(
+            settings_info_card(
+                t("Native session source path"),
+                vec![Input::new(&self.archive_custom_root_input).into_any_element()],
+                settings_button(
+                    Button::new("archive-add-custom-source")
+                        .label(t("Add source"))
+                        .disabled(self.archive_busy),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let root = this.archive_custom_root_input.read(cx).text().to_string();
+                    this.archive_request(
+                        ArchiveRequest::Enable {
+                            agent: this.archive_custom_agent.clone(),
+                            root,
+                        },
+                        cx,
+                    );
+                }))
+                .into_any_element(),
+                zpx(88.),
+                cx,
+            )
+            .into_any_element(),
+        );
+        rows
+    }
+
+    #[cfg(unix)]
+    fn render_local_archive_sessions(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let mut rows = vec![section_title(t("Local archive sessions"), cx)
+            .pt(SPACE_MD)
+            .into_any_element()];
+        let Some(response) = &self.archive else {
+            return rows;
+        };
+        if response.local_sessions.is_empty() && response.local_session_states.is_empty() {
+            rows.push(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(t("No local archive sessions"))
+                    .into_any_element(),
+            );
+            return rows;
+        }
+        for (ix, session) in response.local_sessions.iter().enumerate() {
+            let hidden = response
+                .local_session_states
+                .iter()
+                .any(|state| state.source_key == session.source_key && state.state == "hidden");
+            let key_for_visibility = session.source_key.clone();
+            let key_for_delete = session.source_key.clone();
+            let awaiting_delete = self.local_delete_pending.as_deref() == Some(&session.source_key);
+            let visibility = settings_button(
+                Button::new(("local-archive-visibility", ix))
+                    .label(if hidden {
+                        t("Unhide local archive")
+                    } else {
+                        t("Hide from local list")
+                    })
+                    .disabled(self.archive_busy),
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.local_delete_pending = None;
+                this.archive_request(
+                    if hidden {
+                        ArchiveRequest::LocalUnhide {
+                            source_key: key_for_visibility.clone(),
+                        }
+                    } else {
+                        ArchiveRequest::LocalHide {
+                            source_key: key_for_visibility.clone(),
+                        }
+                    },
+                    cx,
+                );
+            }));
+            let deletion = settings_button(
+                Button::new(("local-archive-delete", ix))
+                    .label(if awaiting_delete {
+                        t("Confirm local archive deletion")
+                    } else {
+                        t("Delete local archive")
+                    })
+                    .disabled(self.archive_busy),
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.local_delete_pending.as_deref() == Some(&key_for_delete) {
+                    this.archive_request(
+                        ArchiveRequest::LocalDelete {
+                            source_key: key_for_delete.clone(),
+                        },
+                        cx,
+                    );
+                } else {
+                    this.local_delete_pending = Some(key_for_delete.clone());
+                    cx.notify();
+                }
+            }));
+            let mut details = vec![
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "{} · {}",
+                        session.metadata.agent,
+                        tilde_path(&session.metadata.source_locator)
+                    ))
+                    .into_any_element(),
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(if hidden {
+                        t("Hidden locally; collection and company sharing continue.")
+                    } else {
+                        t("Local archive remains independent of source logs and company copies.")
+                    })
+                    .into_any_element(),
+            ];
+            if awaiting_delete {
+                details.push(div().text_size(FONT_CAPTION).text_color(theme.danger)
+                    .child(t("Deletion keeps original tool logs and company copies, but stops collection and pending uploads for this session. Recollect explicitly to import again."))
+                    .into_any_element());
+            }
+            rows.push(
+                settings_info_card(
+                    session.metadata.title.clone(),
+                    details,
+                    h_flex()
+                        .gap(SPACE_SM)
+                        .child(visibility)
+                        .child(deletion)
+                        .into_any_element(),
+                    zpx(110.),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        for (ix, state) in response
+            .local_session_states
+            .iter()
+            .filter(|state| state.state == "deleted")
+            .enumerate()
+        {
+            let source_key = state.source_key.clone();
+            rows.push(settings_info_card(
+                state.title.clone(),
+                vec![div().text_size(FONT_CAPTION).text_color(theme.muted_foreground)
+                    .child(format!("{} · {}", state.agent, tilde_path(&state.source_locator)))
+                    .into_any_element(),
+                    div().text_size(FONT_CAPTION).text_color(theme.muted_foreground)
+                    .child(t("Local archive deleted; original tool logs and company copies remain."))
+                    .into_any_element()],
+                settings_button(Button::new(("local-archive-recollect", ix))
+                    .label(t("Recollect local archive")).disabled(self.archive_busy), cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.archive_request(ArchiveRequest::LocalRecollect {
+                            source_key: source_key.clone(),
+                        }, cx)
+                    })).into_any_element(),
+                zpx(100.), cx,
+            ).into_any_element());
+        }
+        rows
+    }
+
     fn render_data(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let snapshot = self.workbench.read(cx).data_settings_snapshot();
@@ -840,7 +3193,7 @@ impl SettingsView {
                 .into_any_element(),
         ];
 
-        let rows = [
+        let mut rows = vec![
             section_title(t("Storage"), cx).into_any_element(),
             settings_info_card(
                 t("Wake data"),
@@ -855,6 +3208,12 @@ impl SettingsView {
                 .into_any_element(),
             self.render_hidden_sessions(cx),
         ];
+        #[cfg(unix)]
+        {
+            rows.extend(self.render_archive_sources(cx));
+            rows.extend(self.render_local_archive_sessions(cx));
+            rows.extend(self.render_share_preview(cx));
+        }
         Self::rows_page(
             "settings-data-scroll",
             t("Data"),
@@ -1511,6 +3870,15 @@ impl SettingsView {
     /// 的 select_settings_page、本身就 notify,目标页在那一次刷到;设置窗开着时主窗的每次
     /// notify(敲一个搜索字)都会到这里,两页都刷是白付两遍 SQL + stat
     fn refresh_snapshots(&mut self, workbench: &Workbench) {
+        #[cfg(unix)]
+        if workbench.settings_page() != SettingsPage::Company {
+            self.company_projects.clear();
+            self.company_active_project = None;
+            self.company_publications.clear();
+            self.company_detail = None;
+            self.company_detail_id = None;
+            self.company_search_results = None;
+        }
         match workbench.settings_page() {
             SettingsPage::Locations => self.locations = workbench.location_settings_snapshot(),
             SettingsPage::MemoryLocations => {
@@ -2175,6 +4543,8 @@ impl Render for SettingsView {
             SettingsPage::MemoryLocations => self.render_memory_locations(cx).into_any_element(),
             SettingsPage::Remotes => self.render_remotes(cx),
             SettingsPage::Connect => self.render_connect(cx),
+            #[cfg(unix)]
+            SettingsPage::Company => self.render_company(cx),
             SettingsPage::Data => self.render_data(cx),
             SettingsPage::Updates => self.render_updates(cx),
             SettingsPage::About => self.render_about(cx),

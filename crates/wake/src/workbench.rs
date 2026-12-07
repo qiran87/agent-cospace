@@ -47,10 +47,11 @@ use gpui_component::{
     StyledExt as _, TitleBar, WindowExt as _,
 };
 
-use wake_core::adapters::{
-    adapter_for, create_adapter_roster_for, path_owns, session_source_path, AdapterLocation,
-    AgentAdapter,
-};
+#[cfg(any(test, not(unix)))]
+use wake_core::adapters::adapter_for;
+#[cfg(not(unix))]
+use wake_core::adapters::create_adapter_roster_for;
+use wake_core::adapters::{path_owns, session_source_path, AdapterLocation, AgentAdapter};
 use wake_core::db::Store;
 use wake_core::links::WakeRef;
 use wake_core::models::Role as MessageRole;
@@ -1033,7 +1034,7 @@ mod session_group_tests {
     };
 
     use super::{
-        clip_tool_text, load_visible_transcript, non_blank_tool_text, same_session_query,
+        clip_tool_text, load_native_transcript, non_blank_tool_text, same_session_query,
         session_group_label, session_matches_filter, toggle_expanded_row, tool_cluster_heading,
         visible_git_branch, SessionsDelegate, SESSION_PAGE_SIZE,
     };
@@ -1365,14 +1366,14 @@ mod session_group_tests {
     }
 
     #[test]
-    fn detail_load_reports_missing_adapter_and_parse_reason() {
+    fn native_transcript_reports_missing_adapter_and_parse_reason() {
         let meta = session("broken", local_ms(2026, 9, 2), false);
 
-        let missing = load_visible_transcript(&[], &meta).expect_err("adapter should be missing");
+        let missing = load_native_transcript(&[], &meta).expect_err("adapter should be missing");
         assert!(missing.contains("No Codex adapter"));
 
         let adapters: Vec<Box<dyn AgentAdapter>> = vec![Box::new(FailingAdapter)];
-        let parse_error = load_visible_transcript(&adapters, &meta)
+        let parse_error = load_native_transcript(&adapters, &meta)
             .expect_err("fixture transcript should fail to parse");
         assert!(parse_error.contains("broken transcript fixture"));
     }
@@ -1999,6 +2000,91 @@ fn visible_git_branch(branch: Option<&str>) -> Option<&str> {
 fn load_visible_transcript(
     adapters: &[Box<dyn AgentAdapter>],
     meta: &SessionMeta,
+) -> Result<(Vec<TranscriptMessage>, Option<String>), String> {
+    #[cfg(unix)]
+    let (messages, archive_notice) = {
+        let _ = adapters;
+        let response =
+            crate::local_archive::request(&agent_cospace_daemon::ipc::Request::ReadNativeSession {
+                agent: meta.agent.as_str().to_string(),
+                native_session_id: meta.id.clone(),
+                source_locator: meta.file_path.clone(),
+            })
+            .map_err(|error| format!("Archived session is unavailable: {error:#}"))?;
+        let parsed = response
+            .parsed_session
+            .ok_or_else(|| "Archived session has no parsed revision".to_string())?;
+        let mainline = parsed
+            .get("mainline")
+            .cloned()
+            .ok_or_else(|| "Archived session has no mainline messages".to_string())?;
+        let messages = serde_json::from_value::<Vec<TranscriptMessage>>(mainline)
+            .map_err(|error| format!("Archived session messages are invalid: {error}"))?;
+        let diagnostics = parsed
+            .get("attachment_diagnostics")
+            .and_then(|value| {
+                serde_json::from_value::<wake_core::adapters::AttachmentDiagnostics>(value.clone())
+                    .ok()
+            })
+            .unwrap_or_default();
+        let total = diagnostics.unavailable
+            + diagnostics.oversized
+            + diagnostics.invalid
+            + diagnostics.policy_excluded;
+        let mut notices = Vec::new();
+        if total > 0 {
+            notices.push(format!(
+                "{}: {} {}, {} {}, {} {}, {} {}",
+                t("Attachment incomplete"),
+                diagnostics.unavailable,
+                t("unavailable"),
+                diagnostics.oversized,
+                t("oversized"),
+                diagnostics.invalid,
+                t("invalid"),
+                diagnostics.policy_excluded,
+                t("policy excluded")
+            ));
+        }
+        let unknown = parsed
+            .get("unknown_line_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if unknown > 0 {
+            notices.push(format!("{}: {}", t("Unrecognized native events"), unknown));
+        }
+        (messages, (!notices.is_empty()).then(|| notices.join(" · ")))
+    };
+    #[cfg(not(unix))]
+    let (messages, archive_notice) = (load_native_transcript(adapters, meta)?, None);
+
+    // 系统内容(Meta)也留着:阅读视图在原位置画"已隐藏 N 条系统内容"的折叠卡(render_msg_row)。
+    // 卡里只有文字,它们的图片不解码、不占图片预算
+    Ok((
+        messages
+            .into_iter()
+            .map(|mut message| {
+                if message.kind == MessageKind::Meta {
+                    message.images.clear();
+                }
+                message
+            })
+            .filter(|message| {
+                !message.text.trim().is_empty()
+                    || !message.tool_calls.is_empty()
+                    || message.thinking.is_some()
+                    || !message.images.is_empty()
+                    || message.kind == MessageKind::CompactSummary
+            })
+            .collect(),
+        archive_notice,
+    ))
+}
+
+#[cfg(any(test, not(unix)))]
+fn load_native_transcript(
+    adapters: &[Box<dyn AgentAdapter>],
+    meta: &SessionMeta,
 ) -> Result<Vec<TranscriptMessage>, String> {
     // adapter_for 按文件路径挑实例：自定义 location 的会话必须由拥有其根的
     // 实例解析；完全找不到对应 agent 时保留可读错误，不再静默变成空详情。
@@ -2016,26 +2102,7 @@ fn load_visible_transcript(
             format!("{error:#}")
         )
     })?;
-
-    // 系统内容(Meta)也留着:阅读视图在原位置画"已隐藏 N 条系统内容"的折叠卡(render_msg_row)。
-    // 卡里只有文字,它们的图片不解码、不占图片预算
-    Ok(transcript
-        .mainline
-        .into_iter()
-        .map(|mut message| {
-            if message.kind == MessageKind::Meta {
-                message.images.clear();
-            }
-            message
-        })
-        .filter(|message| {
-            !message.text.trim().is_empty()
-                || !message.tool_calls.is_empty()
-                || message.thinking.is_some()
-                || !message.images.is_empty()
-                || message.kind == MessageKind::CompactSummary
-        })
-        .collect())
+    Ok(transcript.mainline)
 }
 
 fn toggle_expanded_row(rows: &mut HashSet<usize>, ix: usize) {
@@ -2081,6 +2148,7 @@ struct DetailState {
     loading: bool,
     /// 详情解析的具体失败原因；None 表示加载中或成功。
     error: Option<SharedString>,
+    archive_notice: Option<SharedString>,
     /// 逐消息不等高列表(gpui 原生 ListState,惰性测量)
     msg_list: gpui::ListState,
     /// 展开的工具簇(按消息在 transcript 里的下标)
@@ -2113,6 +2181,7 @@ impl DetailState {
             transcript: Rc::new(Vec::new()),
             loading: true,
             error: None,
+            archive_notice: None,
             // Bottom 对齐 = 聊天语义:打开落在最新消息,向上翻历史
             msg_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, zpx(512.)),
             expanded_tools: HashSet::new(),
@@ -2997,6 +3066,9 @@ struct PathFormSpec {
 
 impl Workbench {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(unix)]
+        let db_path = crate::local_archive::ui_index_path();
+        #[cfg(not(unix))]
         let db_path = wake_core::db::default_db_path();
         // 开库之前先拿索引写锁(拿不到就等 / 弹窗退出,见 index_lock.rs)
         let index_lock = crate::index_lock::take(&db_path);
@@ -3014,8 +3086,28 @@ impl Workbench {
                 std::process::exit(1);
             }
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(error) =
+                std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))
+            {
+                terminal::show_fatal_alert(&format!(
+                    "Agent CoSpace could not protect its UI index: {error}"
+                ));
+                std::process::exit(1);
+            }
+        }
         let store = Arc::new(store);
+        #[cfg(unix)]
+        if let Err(error) = crate::local_archive::restore_ui_index(&store) {
+            terminal::show_fatal_alert(&format!(
+                "Agent CoSpace could not rebuild its UI index from the archive: {error:#}"
+            ));
+            std::process::exit(1);
+        }
         let (adapters, data_locations) = Self::build_roster(&store);
+        let scanning_at_start = !adapters.is_empty();
 
         let list_state = cx.new(|cx| {
             ListState::new(
@@ -3036,13 +3128,18 @@ impl Workbench {
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<BgEvent>();
         let bg_tx = tx.clone();
         let events: Arc<dyn ScanEvents> = Arc::new(ChannelEvents(tx));
-        spawn_scan(
-            adapters.clone(),
-            store.clone(),
-            events.clone(),
-            false,
-            index_lock.clone(),
-        );
+        if !adapters.is_empty() {
+            spawn_scan(
+                adapters.clone(),
+                store.clone(),
+                events.clone(),
+                false,
+                index_lock.clone(),
+            );
+        }
+        #[cfg(unix)]
+        let syncing_hosts = Vec::new();
+        #[cfg(not(unix))]
         let syncing_hosts = store.enabled_remote_host_names();
         spawn_remote_sync_thread(
             &store,
@@ -3054,7 +3151,11 @@ impl Workbench {
             let (store, bg_tx) = (store.clone(), bg_tx.clone());
             std::thread::spawn(move || report_remote_cache_size(&store, &bg_tx));
         }
-        let watcher = start_watcher(adapters.clone(), store.clone(), events.clone());
+        let watcher = if adapters.is_empty() {
+            None
+        } else {
+            start_watcher(adapters.clone(), store.clone(), events.clone())
+        };
         let scan_events = events.clone();
 
         // 事件泵跟 Workbench entity 走，而不是跟主窗口走：Settings 会在主窗口
@@ -3103,7 +3204,7 @@ impl Workbench {
             // 扫描线程已在上面 spawn,首个 Progress 事件到达前先占位为"扫描中",
             // 否则这个窗口内按 ⌘R 会起第二条并发全量扫描
             scan: ScanProgress {
-                scanning: true,
+                scanning: scanning_at_start,
                 ..Default::default()
             },
             refreshing: false,
@@ -3485,6 +3586,9 @@ impl Workbench {
     }
 
     pub(crate) fn data_settings_snapshot(&self) -> DataSettingsSnapshot {
+        #[cfg(unix)]
+        let path = crate::local_archive::ui_index_path();
+        #[cfg(not(unix))]
         let path = wake_core::db::default_db_path();
         let raw = path.to_string_lossy().to_string();
         let index_bytes: u64 = ["", "-wal", "-shm"]
@@ -3509,6 +3613,10 @@ impl Workbench {
 
     pub(crate) fn settings_page(&self) -> SettingsPage {
         self.settings_page
+    }
+
+    pub(crate) fn selected_project_directory(&self) -> Option<&str> {
+        self.selected_project.as_deref()
     }
 
     pub(crate) fn update_status(&self) -> &UpdateStatus {
@@ -3739,6 +3847,9 @@ impl Workbench {
         ) {
             Ok(handle) => {
                 workbench.update(cx, |this, _| this.settings_window = Some(handle.into()));
+                handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .ok();
                 cx.activate(true);
             }
             Err(error) => eprintln!("failed to open Wake settings: {error}"),
@@ -3748,8 +3859,72 @@ impl Workbench {
     /// store 的 location 配置 → active roster + 全量路径快照。new 与
     /// rebuild_roster 共用；解析与组装都在 wake-core，与 scan CLI 同一条路。
     fn build_roster(store: &Arc<Store>) -> (SharedAdapters, SharedLocations) {
-        let roster = create_adapter_roster_for(store);
-        (Arc::new(roster.active), Arc::new(roster.locations))
+        #[cfg(unix)]
+        {
+            use agent_cospace_daemon::ipc::Request;
+            let _ = store;
+            let configured = crate::local_archive::request(&Request::Sources)
+                .map(|response| response.configured)
+                .unwrap_or_default();
+            let base = wake_core::adapters::create_adapters();
+            let mut active = Vec::new();
+            let mut locations = Vec::new();
+            for source in configured.into_iter().filter(|source| source.enabled) {
+                let Some(agent) = AgentId::from_str(&source.agent) else {
+                    continue;
+                };
+                let Some(template) = base.iter().find(|adapter| adapter.agent() == agent) else {
+                    continue;
+                };
+                let adapter = template.with_custom_root(PathBuf::from(source.root));
+                locations.extend(
+                    adapter
+                        .data_roots()
+                        .into_iter()
+                        .map(|path| AdapterLocation {
+                            agent,
+                            path,
+                            enabled: true,
+                            individually_removable: false,
+                        }),
+                );
+                active.push(adapter);
+            }
+            return (Arc::new(active), Arc::new(locations));
+        }
+        #[cfg(not(unix))]
+        {
+            let roster = create_adapter_roster_for(store);
+            (Arc::new(roster.active), Arc::new(roster.locations))
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn archive_sources_changed(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_roster(cx);
+        if !self.adapters.is_empty() {
+            self.kick_incremental_scan(cx);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn archive_local_state_changed(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let task =
+            cx.background_spawn(async move { crate::local_archive::restore_ui_index(&store) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    eprintln!("Agent CoSpace could not refresh the local list: {error:#}");
+                }
+                this.detail = None;
+                this.refresh(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// location 配置变更后的唯一 roster 换代点:同一处换 Arc + 重启 watcher,
@@ -5580,7 +5755,7 @@ impl Workbench {
         let adapters = self.adapters.clone();
         let store = self.store.clone();
         let task = cx.background_spawn(async move {
-            let result = load_visible_transcript(&adapters, &meta).map(|mut messages| {
+            let result = load_visible_transcript(&adapters, &meta).map(|(mut messages, notice)| {
                 // 跳转按钮只给索引里真有的子会话:子会话可能删掉了,有的家是按工具输出认的。
                 // 子会话与这一条同一家、同一台机器
                 let child_key = |id: &str| session_key(meta.agent, &meta.host, id);
@@ -5604,7 +5779,7 @@ impl Workbench {
                     }
                 }
                 let images = take_image_slots(&mut messages);
-                (messages, images)
+                (messages, images, notice)
             });
             (meta.key.clone(), result)
         });
@@ -5620,7 +5795,7 @@ impl Workbench {
                 if let Some(detail) = detail {
                     detail.loading = false;
                     match result {
-                        Ok((messages, images)) => {
+                        Ok((messages, images, notice)) => {
                             detail.msg_list = gpui::ListState::new(
                                 messages.len(),
                                 gpui::ListAlignment::Bottom,
@@ -5647,6 +5822,7 @@ impl Workbench {
                             detail.images = images;
                             detail.zoom = None;
                             detail.error = None;
+                            detail.archive_notice = notice.map(Into::into);
                         }
                         Err(error) => {
                             detail.transcript = Rc::new(Vec::new());
@@ -5655,6 +5831,7 @@ impl Workbench {
                             detail.msg_list =
                                 gpui::ListState::new(0, gpui::ListAlignment::Bottom, zpx(512.));
                             detail.error = Some(error.into());
+                            detail.archive_notice = None;
                         }
                     }
                 }
@@ -6086,6 +6263,7 @@ impl Workbench {
     fn do_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(detail) = &self.detail else { return };
         let meta = detail.meta.clone();
+        #[cfg(not(unix))]
         let adapters = self.adapters.clone();
         let name = exporter::default_file_name(&meta, "md");
         save_as(
@@ -6096,9 +6274,61 @@ impl Workbench {
             t("Exported"),
             t("Export failed"),
             move |path| {
-                let adapter = adapter_for(&adapters, meta.agent, &meta.file_path)
-                    .ok_or_else(|| anyhow::anyhow!("no adapter for this session"))?;
-                std::fs::write(path, exporter::render_markdown(adapter, &meta)?)?;
+                #[cfg(unix)]
+                {
+                    let response = crate::local_archive::request(
+                        &agent_cospace_daemon::ipc::Request::ReadNativeSession {
+                            agent: meta.agent.as_str().to_string(),
+                            native_session_id: meta.id.clone(),
+                            source_locator: meta.file_path.clone(),
+                        },
+                    )?;
+                    let parsed = response
+                        .parsed_session
+                        .ok_or_else(|| anyhow::anyhow!("archived session is unavailable"))?;
+                    std::fs::write(
+                        path,
+                        agent_cospace_daemon::export::markdown_from_parsed(&parsed, &meta)?,
+                    )?;
+                    return Ok(());
+                }
+                #[cfg(not(unix))]
+                {
+                    let adapter = adapter_for(&adapters, meta.agent, &meta.file_path)
+                        .ok_or_else(|| anyhow::anyhow!("no adapter for this session"))?;
+                    std::fs::write(path, exporter::render_markdown(adapter, &meta)?)?;
+                    Ok(())
+                }
+            },
+        )
+        .detach();
+    }
+
+    #[cfg(unix)]
+    fn do_export_dataset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else { return };
+        let meta = detail.meta.clone();
+        let name = format!(
+            "{}-dataset",
+            exporter::default_file_name(&meta, "md").trim_end_matches(".md")
+        );
+        save_as(
+            window,
+            cx,
+            self.store.clone(),
+            name,
+            t("Exported"),
+            t("Export failed"),
+            move |path| {
+                crate::local_archive::request(
+                    &agent_cospace_daemon::ipc::Request::ExportNativeSession {
+                        agent: meta.agent.as_str().to_owned(),
+                        native_session_id: meta.id.clone(),
+                        source_locator: meta.file_path.clone(),
+                        destination: path.to_string_lossy().into_owned(),
+                        include_history: false,
+                    },
+                )?;
                 Ok(())
             },
         )
@@ -6108,195 +6338,6 @@ impl Workbench {
     /// 执行删除:文件进废纸篓 + 自库 tombstone。trash_paths 可能长阻塞
     /// (契约见 terminal/mod.rs,平台缘由见各实现 doc)——必须离开 UI 线程,
     /// 否则界面在授权框弹出的整段时间里完全冻结。
-    fn do_delete(
-        &mut self,
-        plan: Arc<wake_core::cleanup::DeletePlan>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let store = self.store.clone();
-        let keys: Vec<String> = plan
-            .sessions
-            .iter()
-            .map(|session| session.key.clone())
-            .collect();
-        let count = keys.len();
-        let lock = self.index_lock.clone();
-        let task = cx.background_spawn(async move {
-            let _lock = lock;
-            wake_core::cleanup::trash_sessions(&store, &plan.sessions, &plan.targets)
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(hidden) => {
-                    // 等待期间用户可能已翻到别的会话，只在仍停在被删子树时清空。
-                    if this
-                        .detail
-                        .as_ref()
-                        .is_some_and(|detail| keys.iter().any(|key| key == &detail.meta.key))
-                    {
-                        this.detail = None;
-                    }
-                    let message = if hidden {
-                        crate::tp!("Session hidden", "{} sessions hidden", count)
-                    } else {
-                        crate::i18n::tp(
-                            crate::ui::session_trashed_key(),
-                            crate::ui::sessions_trashed_key(),
-                            count as i64,
-                            &[&count],
-                        )
-                    };
-                    window.push_notification(Notification::success(message), cx);
-                    // 立刻把它从列表摘掉,不等 watcher 那 800ms 去抖
-                    this.refresh(cx);
-                    // Settings 正开在 Data 页:已隐藏的会话跟着多一项
-                    if hidden && this.settings_window.is_some() {
-                        this.refresh_hidden_sessions(cx);
-                    }
-                }
-                Err(e) => window
-                    .push_notification(Notification::error(crate::tf!("Delete failed: {}", e)), cx),
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(detail) = &self.detail else { return };
-        // 远程会话只读(菜单项已隐藏,这里兜住快捷键等其余入口):本地只有
-        // 缓存副本,trash 它下次同步就复活;动远端文件是阶段 3 的产品决定
-        if !detail.meta.host.is_empty() {
-            window.push_notification(
-                Notification::info(t(
-                    "Remote sessions are read-only — files stay on the remote host",
-                )),
-                cx,
-            );
-            return;
-        }
-        let meta = detail.meta.clone();
-        // 子会话查不出来就别删:只删根会把子代理一类留成孤儿。分支(Claude Code 的 fork)不随
-        // 原件删:原件没了分支变回顶层会话,watcher 随即把它重解析出完整历史(`ref_dependents`)
-        let plan = match wake_core::cleanup::delete_plan(&self.store, &self.adapters, &meta) {
-            Ok(plan) => Arc::new(plan),
-            Err(e) => {
-                window
-                    .push_notification(Notification::error(crate::tf!("Delete failed: {}", e)), cx);
-                return;
-            }
-        };
-        let nested_count = plan.sessions.len().saturating_sub(1);
-        let kept_branches = plan.kept_branches;
-        // 没有一个目标真在磁盘上 = 会话只活在 agent 自己的库里(OpenCode、Copilot、
-        // Cursor IDE…的虚拟路径 `<db>#<id>`):Wake 不改别家的库,能做的只是不再列出它。
-        // 先前这里照样说"移到废纸篓、随时可还原",两句都不成立
-        let hide_only = !plan
-            .targets
-            .iter()
-            .any(|path| std::path::Path::new(path).exists());
-        let entity = cx.entity();
-        open_alert(window, cx, 440., move |dialog, _, cx| {
-            let meta = meta.clone();
-            let plan = plan.clone();
-            let entity = entity.clone();
-            let theme = cx.theme();
-            // 文件型:说清怎么找回——从废纸篓放回原处,扫描认出它就重新列出
-            // (`Store::release_put_back`);库存型:不动任何文件,只是不再列出
-            let (title, body) = match (hide_only, nested_count > 0) {
-                (true, true) => (
-                    t("Hide this session tree?"),
-                    crate::tp!(
-                        "This session and {} nested session are stored in {1}'s own data, which Wake never changes, so no files are moved. Wake just stops listing them; you can unhide them in Settings → Data.",
-                        "This session and {} nested sessions are stored in {1}'s own data, which Wake never changes, so no files are moved. Wake just stops listing them; you can unhide them in Settings → Data.",
-                        nested_count,
-                        meta.agent.display_name()
-                    ),
-                ),
-                (true, false) => (
-                    t("Hide this session?"),
-                    crate::tf!(
-                        "This session is stored in {}'s own data, which Wake never changes, so no files are moved. Wake just stops listing it; you can unhide it in Settings → Data.",
-                        meta.agent.display_name()
-                    ),
-                ),
-                (false, true) => (
-                    t("Delete this session tree?"),
-                    crate::tp!(
-                        "This session and {} nested session will be moved to {1}. Put them back from {1} and they show up again.",
-                        "This session and {} nested sessions will be moved to {1}. Put them back from {1} and they show up again.",
-                        nested_count,
-                        crate::ui::trash_body()
-                    ),
-                ),
-                (false, false) => (
-                    t("Delete this session?"),
-                    trash_confirm_body().to_string(),
-                ),
-            };
-            dialog
-                .title(
-                    div()
-                        .text_size(FONT_HEADING)
-                        .font_semibold()
-                        .child(title),
-                )
-                .button_props(crate::ui::danger_buttons(if hide_only {
-                    t("Hide")
-                } else {
-                    move_to_trash()
-                }))
-                .child(
-                    v_flex()
-                        .gap(SPACE_SM)
-                        .text_size(FONT_BODY)
-                        .child(body)
-                        // 库存型的 file_path 是虚拟路径,没有可移动的文件,不展示
-                        .when(!hide_only, |this| {
-                            this.child(
-                                div()
-                                    .px(SPACE_SM)
-                                    .py(SPACE_XS)
-                                    .rounded(theme.radius)
-                                    .bg(theme.muted)
-                                    .text_size(FONT_CAPTION)
-                                    // 等宽走主题 token(Menlo 只有 macOS 有;
-                                    // Windows 上找不到会静默回落到比例字体的
-                                    // 系统 UI 字体,与其他路径 chip 不一致)
-                                    .font_family(theme.mono_font_family.clone())
-                                    .child(meta.file_path.clone()),
-                            )
-                        })
-                        .when(meta.agent == AgentId::Codex, |this| {
-                            this.child(
-                                div()
-                                    .text_size(FONT_CAPTION)
-                                    .text_color(theme.muted_foreground)
-                                    .child(t("Only the local file is removed — Codex's own records stay intact.")),
-                            )
-                        })
-                        .when(kept_branches > 0, |this| {
-                            this.child(
-                                div()
-                                    .text_size(FONT_CAPTION)
-                                    .text_color(theme.muted_foreground)
-                                    .child(crate::tp!(
-                                        "Its branch stays and shows the whole conversation.",
-                                        "Its {} branches stay and show the whole conversation.",
-                                        kept_branches
-                                    )),
-                            )
-                        }),
-                )
-                .on_ok(move |_, window, cx| {
-                    entity.update(cx, |this, cx| this.do_delete(plan.clone(), window, cx));
-                    true
-                })
-        });
-    }
-
     fn context_title(&self) -> String {
         if self.favorite_only {
             return t("Starred").to_string();
@@ -7851,19 +7892,18 @@ impl Workbench {
         let session_key = meta.key.clone();
         let session_title = meta.title.clone();
         let export_entity = cx.entity();
+        #[cfg(unix)]
+        let dataset_entity = export_entity.clone();
         let reveal_entity = export_entity.clone();
-        let delete_entity = export_entity.clone();
-        // 远程会话只读:Delete 项整个不出现(阶段 1 不做远程删除——本地能
-        // trash 的只有缓存副本,下次 rsync 就复活,语义是骗人的)
-        let menu_is_remote = !meta.host.is_empty() || self.cleanup.open;
         let more_menu = Button::new("more-actions")
             .ghost()
             .rounded(RADIUS_BUTTON)
             .icon(icon("icons/more-horizontal.svg").with_size(zpx(16.)))
-            .dropdown_menu(move |menu, _, cx| {
+            .dropdown_menu(move |menu, _, _cx| {
                 let export_entity = export_entity.clone();
+                #[cfg(unix)]
+                let dataset_entity = dataset_entity.clone();
                 let reveal_entity = reveal_entity.clone();
-                let delete_entity = delete_entity.clone();
                 menu.min_w(zpx(210.))
                     .item(
                         PopupMenuItem::new(t(" Export as Markdown"))
@@ -7874,6 +7914,24 @@ impl Workbench {
                                 });
                             }),
                     )
+                    .when(cfg!(unix), |menu| {
+                        #[cfg(unix)]
+                        {
+                            menu.item(
+                                PopupMenuItem::new(t(" Export formal dataset"))
+                                    .icon(icon("icons/download.svg").with_size(zpx(15.)))
+                                    .on_click(move |_, window, cx| {
+                                        dataset_entity.update(cx, |this, cx| {
+                                            this.do_export_dataset(window, cx)
+                                        });
+                                    }),
+                            )
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            menu
+                        }
+                    })
                     .item(
                         PopupMenuItem::new(format!(" {}", reveal_in_fm()))
                             .icon(icon("icons/folder.svg").with_size(zpx(15.)))
@@ -7913,23 +7971,6 @@ impl Workbench {
                                 }
                             }),
                     )
-                    .when(!menu_is_remote, |menu| {
-                        menu.separator().item(
-                            PopupMenuItem::element(|_, cx| {
-                                div().text_color(cx.theme().danger).child(move_to_trash())
-                            })
-                            .icon(
-                                icon("icons/trash-2.svg")
-                                    .with_size(zpx(15.))
-                                    .text_color(cx.theme().danger),
-                            )
-                            .on_click(move |_, window, cx| {
-                                delete_entity.update(cx, |this, cx| {
-                                    this.confirm_delete(window, cx);
-                                });
-                            }),
-                        )
-                    })
             })
             .anchor(Anchor::TopRight);
 
@@ -8326,6 +8367,16 @@ impl Workbench {
                 meta_rows,
                 theme,
             ))
+            .when_some(detail.archive_notice.clone(), |view, notice| {
+                view.child(
+                    div()
+                        .px(SPACE_MD)
+                        .py(SPACE_SM)
+                        .bg(theme.warning.opacity(0.12))
+                        .text_color(theme.foreground)
+                        .child(notice),
+                )
+            })
             .child(if detail.loading {
                 h_flex()
                     .flex_1()
@@ -9310,7 +9361,7 @@ fn empty_state(
         )
 }
 
-fn image_format_of(media_type: &str) -> Option<gpui::ImageFormat> {
+pub(crate) fn image_format_of(media_type: &str) -> Option<gpui::ImageFormat> {
     use gpui::ImageFormat as Format;
     Some(match media_type.trim().to_ascii_lowercase().as_str() {
         "image/png" => Format::Png,
@@ -9326,12 +9377,12 @@ fn image_format_of(media_type: &str) -> Option<gpui::ImageFormat> {
 }
 
 #[derive(Clone, Copy)]
-struct ImageProbe {
-    dims: (u32, u32),
-    decoded_pixels: u64,
+pub(crate) struct ImageProbe {
+    pub(crate) dims: (u32, u32),
+    pub(crate) decoded_pixels: u64,
 }
 
-fn image_probe(bytes: &[u8], format: gpui::ImageFormat) -> Option<ImageProbe> {
+pub(crate) fn image_probe(bytes: &[u8], format: gpui::ImageFormat) -> Option<ImageProbe> {
     use image::AnimationDecoder as _;
 
     const MAX_DIMENSION: u32 = 8_192;
@@ -9749,66 +9800,71 @@ fn markdown_body(
     // 首次解析路径，避免代码块短暂保留上一种模式的颜色。
     let themed_id: SharedString = format!("{id}-{}", if dark { "dark" } else { "light" }).into();
 
-    let view = TextView::markdown(themed_id, text)
-        .style(
-            TextViewStyle {
-                heading_base_font_size: base.into(),
-                paragraph_gap,
-                is_dark: dark,
-                highlight_theme: if dark {
-                    HighlightTheme::default_dark()
-                } else {
-                    HighlightTheme::default_light()
-                },
-                ..Default::default()
-            }
-            .heading_font_size(|level, base| match level {
-                1 => base * 1.45,
-                2 => base * 1.28,
-                3 => base * 1.14,
-                4 => base * 1.05,
-                _ => base,
-            })
-            .code_block(
-                StyleRefinement::default()
-                    .bg(code_bg)
-                    .border_1()
-                    .border_color(code_border)
-                    .rounded(code_radius)
-                    .px(SPACE_LG)
-                    .py(SPACE_MD),
-            ),
-        )
-        .code_block_actions(|block, _window, cx| {
-            let theme = cx.theme();
-            let code = block.code();
-            h_flex()
-                .items_center()
-                .gap(SPACE_SM)
-                .px(zpx(6.))
-                .text_size(FONT_LABEL)
-                .text_color(theme.muted_foreground)
-                .when_some(block.lang(), |actions, lang| actions.child(lang))
-                .child(
-                    div()
-                        .id("code-copy")
-                        .size(zpx(20.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(RADIUS_BADGE)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.secondary_hover))
-                        .tooltip(|window, cx| {
-                            gpui_component::tooltip::Tooltip::new(t("Copy code")).build(window, cx)
-                        })
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
-                        })
-                        .child(icon("icons/copy.svg").with_size(zpx(12.))),
-                )
+    let text: SharedString = text.into();
+    let view = if let Some(safe) = crate::untrusted_markdown::sanitize(text.as_ref()) {
+        TextView::markdown(themed_id, safe)
+    } else {
+        TextView::markdown(themed_id, crate::untrusted_markdown::literal(text.as_ref()))
+    }
+    .style(
+        TextViewStyle {
+            heading_base_font_size: base.into(),
+            paragraph_gap,
+            is_dark: dark,
+            highlight_theme: if dark {
+                HighlightTheme::default_dark()
+            } else {
+                HighlightTheme::default_light()
+            },
+            ..Default::default()
+        }
+        .heading_font_size(|level, base| match level {
+            1 => base * 1.45,
+            2 => base * 1.28,
+            3 => base * 1.14,
+            4 => base * 1.05,
+            _ => base,
         })
-        .selectable(true);
+        .code_block(
+            StyleRefinement::default()
+                .bg(code_bg)
+                .border_1()
+                .border_color(code_border)
+                .rounded(code_radius)
+                .px(SPACE_LG)
+                .py(SPACE_MD),
+        ),
+    )
+    .code_block_actions(|block, _window, cx| {
+        let theme = cx.theme();
+        let code = block.code();
+        h_flex()
+            .items_center()
+            .gap(SPACE_SM)
+            .px(zpx(6.))
+            .text_size(FONT_LABEL)
+            .text_color(theme.muted_foreground)
+            .when_some(block.lang(), |actions, lang| actions.child(lang))
+            .child(
+                div()
+                    .id("code-copy")
+                    .size(zpx(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(RADIUS_BADGE)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.secondary_hover))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(t("Copy code")).build(window, cx)
+                    })
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+                    })
+                    .child(icon("icons/copy.svg").with_size(zpx(12.))),
+            )
+    })
+    .selectable(true);
     crate::markdown_links::with_session_links(view, host, project_path)
 }
 

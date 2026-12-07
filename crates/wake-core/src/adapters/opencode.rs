@@ -1,5 +1,7 @@
 use super::parse_utils::*;
-use super::sqlite_ro::{has_table, open_sqlite_ro, strip_virtual_path, virtual_path, SqliteRo};
+use super::sqlite_ro::{
+    has_table, open_sqlite_ro, strip_virtual_path, table_columns, virtual_path, SqliteRo,
+};
 use super::AgentAdapter;
 use crate::models::*;
 use anyhow::{anyhow, Result};
@@ -70,15 +72,43 @@ struct OcDb {
 }
 
 /// 两代 session 表的公共列(别名 s;content_len 子查询两代不同,单独拼)
-const ROW_COLS: &str = "s.id, s.directory, s.title, s.time_created, s.time_updated,
-        s.model, s.tokens_input + s.tokens_output + s.tokens_reasoning,
-        s.time_archived, s.version";
-
-fn select_from(table: &str, content_len: &str, v2_messages: &str) -> String {
+fn select_from(
+    conn: &rusqlite::Connection,
+    table: &str,
+    content_len: &str,
+    v2_messages: &str,
+) -> String {
+    let columns = table_columns(conn, table);
+    let col = |name: &str, fallback: &str| {
+        if columns.contains(name) {
+            format!("s.{name}")
+        } else {
+            fallback.to_owned()
+        }
+    };
+    // OpenCode 1.3 stores model and usage in message.data rather than in the
+    // session table. Older builds had these denormalized columns. Keep both
+    // layouts readable without dropping all sessions on a missing column.
+    let tokens = ["tokens_input", "tokens_output", "tokens_reasoning"]
+        .iter()
+        .map(|name| format!("COALESCE({},0)", col(name, "0")))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let row_cols = format!(
+        "s.id, {}, {}, {}, {}, {}, {tokens}, {}, {}",
+        col("directory", "NULL"),
+        col("title", "NULL"),
+        col("time_created", "NULL"),
+        col("time_updated", "NULL"),
+        col("model", "NULL"),
+        col("time_archived", "NULL"),
+        col("version", "NULL")
+    );
     format!(
-        "SELECT {ROW_COLS}, {content_len} AS content_len,
-                {v2_messages} AS v2_messages, s.parent_id
-         FROM {table} s"
+        "SELECT {row_cols}, {content_len} AS content_len,
+                {v2_messages} AS v2_messages, {} AS parent_id
+         FROM {table} s",
+        col("parent_id", "NULL")
     )
 }
 
@@ -111,7 +141,7 @@ fn rows_sql(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     // 早期 preview schema:session_v2 是全集,session 仅作 v1 回捞。
     if has_session_v2 {
         let len = if has_messages_v2 { message_len } else { "0" };
-        selects.push(select_from("session_v2", len, "1"));
+        selects.push(select_from(conn, "session_v2", len, "1"));
     }
 
     if has_session {
@@ -124,7 +154,7 @@ fn rows_sql(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
             (false, true) => (message_len.to_string(), "1".to_string()),
             (false, false) => ("0".to_string(), "0".to_string()),
         };
-        let mut sql = select_from("session", &len, &v2);
+        let mut sql = select_from(conn, "session", &len, &v2);
         if has_session_v2 {
             sql.push_str(" WHERE s.id NOT IN (SELECT id FROM session_v2)");
         }

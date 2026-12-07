@@ -31,6 +31,8 @@ pub(crate) mod parse_utils;
 pub(crate) mod pi_format;
 pub(crate) mod sqlite_ro;
 
+pub use parse_utils::{capture_attachment_diagnostics, AttachmentDiagnostics};
+
 /// `<文件>#<id>` 虚拟路径拆成两半(不看磁盘)
 pub use sqlite_ro::split_virtual_path;
 /// The local source file for a session, including mirrored remote sessions.

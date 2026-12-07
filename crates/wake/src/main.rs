@@ -11,6 +11,8 @@ mod format;
 mod i18n;
 mod index_lock;
 mod links;
+#[cfg(unix)]
+mod local_archive;
 mod main_window;
 mod markdown_links;
 mod prefs;
@@ -18,6 +20,7 @@ mod settings;
 mod theme;
 mod ui;
 mod ui_zoom;
+mod untrusted_markdown;
 mod update;
 mod workbench;
 
@@ -347,13 +350,29 @@ pub(crate) fn app_menus() -> Vec<Menu> {
 }
 
 fn main() {
-    // wake:// 链接(#82):Windows / Linux 从命令行参数来——已经有一个 Wake 窗口在用同一个库,
-    // 就交给它、自己不起;macOS 由系统交给 on_open_urls(冷启动也是)
-    if !links::startup_links().is_empty()
-        && links::forward_to_running(&wake_core::db::default_db_path())
-    {
+    #[cfg(unix)]
+    if local_archive::daemon_entry() {
         return;
     }
+    // wake:// 链接(#82):Windows / Linux 从命令行参数来——已经有一个 Wake 窗口在用同一个库,
+    // 就交给它、自己不起;macOS 由系统交给 on_open_urls(冷启动也是)
+    #[cfg(unix)]
+    let ui_index = local_archive::ui_index_path();
+    #[cfg(not(unix))]
+    let ui_index = wake_core::db::default_db_path();
+    if !links::startup_links().is_empty() && links::forward_to_running(&ui_index) {
+        return;
+    }
+    #[cfg(unix)]
+    let first_archive_consent = match local_archive::start() {
+        Ok(response) => response.configured.is_empty(),
+        Err(error) => {
+            wake_core::services::terminal::show_fatal_alert(&format!(
+                "Agent CoSpace could not start its local archive: {error:#}"
+            ));
+            return;
+        }
+    };
     let (link_tx, mut link_rx) = futures::channel::mpsc::unbounded::<String>();
     for url in links::startup_links() {
         let _ = link_tx.unbounded_send(url.clone());
@@ -382,6 +401,8 @@ fn main() {
         // 都走这里,不只 ⌘Q
         cx.on_app_quit(|cx| {
             main_window::flush(cx);
+            #[cfg(unix)]
+            let _ = local_archive::request(&agent_cospace_daemon::ipc::Request::Shutdown);
             async {}
         })
         .detach();
@@ -412,13 +433,22 @@ fn main() {
         cx.bind_keys(key_bindings());
         cx.set_menus(app_menus());
 
-        open_main_window_or_exit(cx, "open");
+        let main_handle = open_main_window_or_exit(cx, "open");
         cx.activate(true);
+        #[cfg(unix)]
+        if first_archive_consent {
+            if let Some(workbench) = activate_main(main_handle, cx) {
+                workbench.update(cx, |workbench, cx| {
+                    workbench.select_settings_page(settings::SettingsPage::Data, cx);
+                    workbench.open_settings(cx);
+                });
+            }
+        }
 
         // 开窗之后(主窗在了、索引锁拿到了)才收链接:Windows / Linux 监听收件箱,别的
         // Wake 进程转来的链接从那里来;Windows 每次启动把 wake: 协议指向自己
         #[cfg(not(target_os = "macos"))]
-        links::listen(&wake_core::db::default_db_path(), link_tx);
+        links::listen(&ui_index, link_tx);
         #[cfg(windows)]
         std::thread::spawn(wake_core::links::register_scheme);
         // 主窗没开就先开,再交给主窗里的 Workbench(这里已在 AsyncApp::update 里,直接走正文)

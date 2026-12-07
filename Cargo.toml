@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/wake-core", "crates/wake"]
+members = ["crates/wake-core", "crates/wake", "crates/agent-cospace-archive", "crates/agent-cospace-protocol", "crates/agent-cospace-daemon", "crates/agent-cospace-server"]
 
 [workspace.package]
 version = "0.10.4"

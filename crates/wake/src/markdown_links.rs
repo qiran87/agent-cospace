@@ -83,7 +83,13 @@ fn resolve_link(
             // before the remote guard and without consulting the local filesystem.
             !(scheme.contains('.') && without_line_number(href) == Some(*scheme))
         });
-    if scheme.is_some_and(|scheme| !scheme.eq_ignore_ascii_case("file")) {
+    if let Some(scheme) = scheme.filter(|scheme| !scheme.eq_ignore_ascii_case("file")) {
+        if ["javascript", "data", "vbscript", "about", "blob"]
+            .iter()
+            .any(|unsafe_scheme| scheme.eq_ignore_ascii_case(unsafe_scheme))
+        {
+            return LinkTarget::Unavailable;
+        }
         return LinkTarget::External;
     }
     // rsync 只镜像会话数据。远程正文路径不能展开本机 HOME,也不能探测本机。
@@ -457,6 +463,16 @@ mod tests {
             }
             for href in ["", "#section"] {
                 assert_eq!(resolve_link(href, remote, "", || None), LinkTarget::Ignore);
+            }
+            for href in [
+                "javascript:alert(1)",
+                "DATA:text/html,<script>alert(1)</script>",
+                "vbscript:alert(1)",
+            ] {
+                assert_eq!(
+                    resolve_link(href, remote, "", || None),
+                    LinkTarget::Unavailable
+                );
             }
         }
     }

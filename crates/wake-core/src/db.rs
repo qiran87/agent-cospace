@@ -97,6 +97,11 @@ CREATE TABLE IF NOT EXISTS tombstones (
   file_mtime INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS cospace_hidden_cache (
+  key TEXT PRIMARY KEY,
+  file_path TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS custom_roots (
   agent    TEXT NOT NULL,
   path     TEXT NOT NULL,
@@ -925,9 +930,51 @@ impl Store {
         let tx = conn.transaction()?;
         for (meta, mtime) in metas {
             // quick 路径也是写库路径,认领的替身同样挡在门外
-            if !is_claimed(&tx, &meta.key)? {
+            let hidden: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tombstones WHERE key=?1 OR file_path=?2)",
+                params![meta.key, meta.file_path],
+                |row| row.get(0),
+            )?;
+            if !is_claimed(&tx, &meta.key)? && !hidden {
                 upsert_session(&tx, meta, *mtime)?;
             }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reconcile the rebuildable Wake list with Agent CoSpace's authoritative
+    /// hidden/deleted markers in DATA. The tracking table distinguishes these
+    /// cache tombstones from Wake's legacy user-initiated tombstones.
+    pub fn sync_archive_hidden(&self, hidden: &[(String, String)]) -> Result<()> {
+        let mut conn = self.write.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS cospace_hidden_cache (key TEXT PRIMARY KEY, file_path TEXT NOT NULL)")?;
+        let old = {
+            let mut stmt = tx.prepare("SELECT key,file_path FROM cospace_hidden_cache")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (key, path) in old {
+            if !hidden.iter().any(|entry| entry.0 == key && entry.1 == path) {
+                tx.execute(
+                    "DELETE FROM tombstones WHERE key=?1 AND file_path=?2",
+                    params![key, path],
+                )?;
+                tx.execute("DELETE FROM cospace_hidden_cache WHERE key=?1", [key])?;
+            }
+        }
+        for (key, path) in hidden {
+            delete_session_row(&tx, key)?;
+            tx.execute("INSERT OR REPLACE INTO tombstones(file_path,key,deleted_at,file_size,file_mtime) VALUES(?1,?2,?3,NULL,NULL)", params![path,key,now_ms()])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO cospace_hidden_cache(key,file_path) VALUES(?1,?2)",
+                params![key, path],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -1250,8 +1297,9 @@ impl Store {
     pub fn tombstones(&self) -> Result<Vec<Tombstone>> {
         let conn = self.read.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT file_path, COALESCE(key, ''), COALESCE(deleted_at, 0) FROM tombstones
-             ORDER BY rowid",
+            "SELECT t.file_path, COALESCE(t.key, ''), COALESCE(t.deleted_at, 0) FROM tombstones t
+             WHERE NOT EXISTS(SELECT 1 FROM cospace_hidden_cache c WHERE c.key=t.key AND c.file_path=t.file_path)
+             ORDER BY t.rowid",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Tombstone {

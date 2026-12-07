@@ -186,35 +186,12 @@ macro_rules! trash_copy {
         pub fn move_to_trash() -> &'static str {
             crate::i18n::t(concat!("Move to ", $noun))
         }
-        // 删除成功的通知。单/复数两支都返回 **key** 而非译文:调用点用
-        // `i18n::tp` 按条数选支,选支这一步必须发生在查表之前
-        pub fn session_trashed_key() -> &'static str {
-            concat!("Session moved to ", $noun)
-        }
-        pub fn sessions_trashed_key() -> &'static str {
-            concat!("{} sessions moved to ", $noun)
-        }
-        /// 确认框正文里嵌的名词(冠词随名词变,故与 $noun 分开)
-        pub fn trash_body() -> &'static str {
-            crate::i18n::t($body)
-        }
         /// 批量清理确认的恢复方式与空间回收条件。
         pub fn cleanup_trash_hint() -> &'static str {
             crate::i18n::t(concat!(
                 "You can restore files from ",
                 $body,
                 ". Space is freed after emptying it."
-            ))
-        }
-        /// 删除确认框正文(下面接着是文件路径)。找回的方式要说准:从废纸篓放回原处,
-        /// 扫描认出原样回来的文件就重新列出(`Store::release_put_back`)
-        pub fn trash_confirm_body() -> &'static str {
-            crate::i18n::t(concat!(
-                "This file will be moved to ",
-                $body,
-                ". Put it back from ",
-                $body,
-                " and the session shows up again."
             ))
         }
     };

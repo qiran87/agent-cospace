@@ -783,10 +783,10 @@ pub const HL_CLOSE: char = '\u{e001}';
 
 /// 单条消息正文入库/传输上限
 pub const MAX_MSG_TEXT: usize = 32 * 1024;
-/// 单张图片的 base64 文本上限（约 12 MiB 原始图片）。
-pub const MAX_IMAGE_B64: usize = 16 * 1024 * 1024;
-/// 本地引用图片的读取上限，与内联图片解码后的量级保持一致。
-pub const MAX_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
+/// 单张图片默认采集上限，和 Agent CoSpace V2 ATT-02 一致。
+pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+/// 20 MiB 原始图片的最大 base64 编码长度（不含 data URI 前缀）。
+pub const MAX_IMAGE_B64: usize = (MAX_IMAGE_BYTES as usize).div_ceil(3) * 4;
 /// tool 输入/输出、thinking 上限
 pub const MAX_TOOL_IO: usize = 16 * 1024;
 pub const MAX_TITLE: usize = 80;

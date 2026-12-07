@@ -516,14 +516,30 @@ fn tombstone_primitives() {
     assert!(store.get_session("codex:s2").unwrap().is_some());
 
     // remove_trashed_sessions 后按 file_path 记墓碑。
-    // 注意分层:write_meta_only 是纯写入原语、不查墓碑——防复活由
-    // scanner 两条路径先过 is_tombstoned 保证(端到端见 scanner_finale.rs)
+    // Native scans and the archive cache both honor tombstones.
     store
         .remove_trashed_sessions(&["codex:s2".to_string()], &HashMap::new())
         .unwrap();
     assert!(store.get_session("codex:s2").unwrap().is_none());
     assert!(store.is_tombstoned(&m.file_path).unwrap());
     assert!(!store.is_tombstoned("/tmp/other.jsonl").unwrap());
+}
+
+#[test]
+fn cospace_hidden_cache_reconciles_without_exposing_legacy_hidden_rows() {
+    let (_dir, store) = temp_store();
+    let session = meta("codex:cospace-hidden", "Hidden archive");
+    store.write_meta_only(&[(session.clone(), 1)]).unwrap();
+    store
+        .sync_archive_hidden(&[(session.key.clone(), session.file_path.clone())])
+        .unwrap();
+    assert!(store.get_session(&session.key).unwrap().is_none());
+    assert!(store.tombstones().unwrap().is_empty());
+    store.write_meta_only(&[(session.clone(), 2)]).unwrap();
+    assert!(store.get_session(&session.key).unwrap().is_none());
+    store.sync_archive_hidden(&[]).unwrap();
+    store.write_meta_only(&[(session.clone(), 3)]).unwrap();
+    assert!(store.get_session(&session.key).unwrap().is_some());
 }
 
 #[test]

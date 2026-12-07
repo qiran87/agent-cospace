@@ -688,6 +688,14 @@ fn parse_claude_jsonl(
             }
             continue;
         }
+        // Claude Code 2.1 writes hook status while a subagent runs. The final
+        // result is in the conversation rows; keep other progress subtypes
+        // visible as unknown until their meaning is verified.
+        if typ == "progress"
+            && row.pointer("/data/type").and_then(Value::as_str) == Some("hook_progress")
+        {
+            continue;
+        }
         if typ != "user" && typ != "assistant" && typ != "system" {
             if typ.is_empty() || !KNOWN_SKIP_TYPES.contains(&typ) {
                 unknown_lines += 1;
@@ -1321,6 +1329,22 @@ impl AgentAdapter for ClaudeAdapter {
 mod tests {
     use super::*;
     use crate::adapters::claude_desktop::write_test_record;
+
+    #[test]
+    fn hook_progress_is_known_but_other_progress_remains_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("session.jsonl");
+        fs::write(
+            &transcript,
+            concat!(
+                "{\"type\":\"progress\",\"data\":{\"type\":\"hook_progress\"}}\n",
+                "{\"type\":\"progress\",\"data\":{\"type\":\"future_progress\"}}\n"
+            ),
+        )
+        .unwrap();
+        let parsed = parse_claude_jsonl(&transcript, true, false, None).unwrap();
+        assert_eq!(parsed.unknown_lines, 1);
+    }
 
     fn head(root: &str, first_ts: i64, born: Option<i64>) -> Head {
         Head {
